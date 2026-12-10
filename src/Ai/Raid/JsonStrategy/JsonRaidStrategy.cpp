@@ -74,12 +74,20 @@ float JsonSuppressMultiplier::GetValue(Action* action)
     if (_names.count(action->getName()))
         return 0.0f;
 
-    // Category token "@damage": zero every non-healing damage cast — the type
-    // filter a name list can't express. Mirrors ThaddiusGenericMultiplier's
-    // `dynamic_cast<CastSpellAction*> && !CastHealingSpellAction`, so a death-
-    // sync suppress can throttle DPS generically without naming every spell.
+    // Category token "@damage": zero every non-healing damage cast.
     if (_names.count("@damage") && dynamic_cast<CastSpellAction*>(action) &&
         !dynamic_cast<CastHealingSpellAction*>(action))
+        return 0.0f;
+
+    // Category token "@heal": zero every healing cast.
+    if (_names.count("@heal") && dynamic_cast<CastHealingSpellAction*>(action))
+        return 0.0f;
+
+    // Category token "@aoe" (or "@cleave"): zero every AoE threat/damage cast so
+    // DPS don't accidentally cleave protected adds (e.g. Faerlina Worshippers,
+    // CC'd targets, Gluth chow).
+    if ((_names.count("@aoe") || _names.count("@cleave")) &&
+        action->getThreatType() == Action::ActionThreatType::Aoe)
         return 0.0f;
 
     return 1.0f;

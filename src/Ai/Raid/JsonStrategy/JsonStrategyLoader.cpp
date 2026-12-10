@@ -85,6 +85,14 @@ std::string RaidJsonMode::EngagedBoss(ObjectGuid bot) const
 
 std::string RaidJsonRuleSet::ResolveDir() const
 {
+    if (!_dirOverride.empty())
+    {
+        std::string dir = _dirOverride;
+        if (dir.back() != '/' && dir.back() != '\\')
+            dir += '/';
+        return dir;
+    }
+
     // Resolved relative to the worldserver working directory (the `server/`
     // folder), matching the mod-ollama-chat RAG-path precedent. Override with
     // `RaidJson.Dir` in any loaded .conf.
@@ -92,6 +100,26 @@ std::string RaidJsonRuleSet::ResolveDir() const
     if (!dir.empty() && dir.back() != '/' && dir.back() != '\\')
         dir += '/';
     return dir;
+}
+
+static std::string JsonListToCsv(json const& node)
+{
+    std::string out;
+    auto append = [&out](json const& el)
+    {
+        if (!out.empty())
+            out += ",";
+        if (el.is_number_integer())
+            out += std::to_string(el.get<int>());
+        else if (el.is_string())
+            out += el.get<std::string>();
+    };
+    if (node.is_array())
+        for (auto const& el : node)
+            append(el);
+    else
+        append(node);
+    return out;
 }
 
 // Encode the orbit shape's tunables into the "::qualifier" the factory hands to
@@ -167,6 +195,23 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
             bool selfPresent = t.value("self_aura_present", true);
             q += "|self=" + selfAura + "|selfhas=" + (selfPresent ? "1" : "0");
         }
+        std::string split = t.value("split", std::string());
+        if (!split.empty())
+            q += "|split=" + split;
+        if (t.contains("boss_hp_below"))
+        {
+            char hb[32];
+            std::snprintf(hb, sizeof(hb), "|hpbelow=%.2f", t["boss_hp_below"].get<float>());
+            q += hb;
+        }
+        if (t.contains("boss_hp_above"))
+        {
+            char ha[32];
+            std::snprintf(ha, sizeof(ha), "|hpabove=%.2f", t["boss_hp_above"].get<float>());
+            q += ha;
+        }
+        if (t.contains("boss_victim"))
+            q += std::string("|victim=") + (t["boss_victim"].get<bool>() ? "1" : "0");
         out = "json encounter::" + q;
         return true;
     }
@@ -206,6 +251,15 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
         std::string role = t.value("role", std::string());
         if (!role.empty())
             q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        if (t.contains("boss_hp_below"))
+        {
+            char hb[32];
+            std::snprintf(hb, sizeof(hb), "|hpbelow=%.2f", t["boss_hp_below"].get<float>());
+            q += hb;
+        }
         out = "json precast::" + q;
         return true;
     }
@@ -417,6 +471,148 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
         if (!role.empty())
             q += "|role=" + role;
         out = "json isalive::" + q;
+        return true;
+    }
+    if (shape == "boss_hp")
+    {
+        std::string boss = t.value("boss", fileBoss);
+        if (boss.empty())
+        {
+            errors.push_back(fname + ": boss_hp needs a 'boss' (rule or file level)");
+            return false;
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "|below=%.2f|above=%.2f",
+                      t.value("below", 100.0f), t.value("above", 0.0f));
+        std::string q = "boss=" + boss + buf;
+        std::string role = t.value("role", std::string());
+        if (!role.empty())
+            q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        std::string detect = t.value("detect", std::string());
+        if (!detect.empty())
+            q += "|detect=" + detect;
+        out = "json bosshp::" + q;
+        return true;
+    }
+    if (shape == "unit_aura")
+    {
+        std::string aura;
+        if (t.contains("aura"))
+            aura = t["aura"].is_number_integer() ? std::to_string(t["aura"].get<int>())
+                                                 : t["aura"].get<std::string>();
+        if (aura.empty())
+        {
+            errors.push_back(fname + ": unit_aura needs 'aura' (spell name or id)");
+            return false;
+        }
+        std::string unit = t.value("unit", std::string("boss"));
+        std::string boss = t.value("boss", fileBoss);
+        bool present = t.value("present", true);
+        uint32 stacks = t.value("min_stacks", t.value("stacks", 1u));
+        bool includeCast = t.value("include_cast", true);
+        std::string q = "unit=" + unit + "|aura=" + aura +
+                        "|present=" + (present ? "1" : "0") +
+                        "|stacks=" + std::to_string(stacks) +
+                        "|cast=" + (includeCast ? "1" : "0");
+        if (!boss.empty())
+            q += "|boss=" + boss;
+        std::string role = t.value("role", std::string());
+        if (!role.empty())
+            q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        std::string detect = t.value("detect", std::string());
+        if (!detect.empty())
+            q += "|detect=" + detect;
+        out = "json unitaura::" + q;
+        return true;
+    }
+    if (shape == "boss_cast")
+    {
+        std::string boss = t.value("boss", fileBoss);
+        if (boss.empty())
+        {
+            errors.push_back(fname + ": boss_cast needs a 'boss' (rule or file level)");
+            return false;
+        }
+        std::string spell = t.contains("spell") ? JsonListToCsv(t["spell"]) : "";
+        if (spell.empty())
+        {
+            errors.push_back(fname + ": boss_cast needs 'spell' (name, id, or array)");
+            return false;
+        }
+        uint32 windowMs = t.value("window_ms", 0u);
+        std::string q = "boss=" + boss + "|spell=" + spell + "|window=" + std::to_string(windowMs);
+        std::string role = t.value("role", std::string());
+        if (!role.empty())
+            q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        std::string detect = t.value("detect", std::string());
+        if (!detect.empty())
+            q += "|detect=" + detect;
+        out = "json bosscast::" + q;
+        return true;
+    }
+    if (shape == "tank_low_hp")
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "hp=%.2f", t.value("hp_pct", 60.0f));
+        std::string q = std::string(buf) + "|which=" + t.value("which", std::string("maintank"));
+        std::string role = t.value("role", std::string());
+        if (!role.empty())
+            q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        out = "json tanklowhp::" + q;
+        return true;
+    }
+    if (shape == "raid_low_hp")
+    {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "hp=%.2f|count=%u", t.value("hp_pct", 70.0f), t.value("count", 4u));
+        std::string q = buf;
+        std::string role = t.value("role", std::string());
+        if (!role.empty())
+            q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        out = "json raidlowhp::" + q;
+        return true;
+    }
+    if (shape == "add_alive")
+    {
+        std::string add = t.contains("add") ? JsonListToCsv(t["add"]) : "";
+        if (add.empty())
+        {
+            errors.push_back(fname + ": add_alive needs 'add' (name, entry, or array)");
+            return false;
+        }
+        bool present = t.value("present", true);
+        uint32 minCount = t.value("min_count", t.value("count", 1u));
+        float maxDist = t.value("max_distance_to_boss", 0.0f);
+        std::string boss = t.value("boss", fileBoss);
+        std::string detect = t.value("detect", std::string("nearest"));
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", maxDist);
+        std::string q = "add=" + add + "|present=" + (present ? "1" : "0") +
+                        "|count=" + std::to_string(minCount) + "|maxdist=" + buf + "|detect=" + detect;
+        if (!boss.empty())
+            q += "|boss=" + boss;
+        std::string role = t.value("role", std::string());
+        if (!role.empty())
+            q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        out = "json addalive::" + q;
         return true;
     }
 
@@ -653,6 +849,12 @@ void RaidJsonRuleSet::Load()
                         // after Magnetic Pull). Appended only when false (byte-stable).
                         if (!p.value("sticky", true))
                             q += "|sticky=0";
+                        if (p.contains("exclude"))
+                        {
+                            std::string ex = JsonListToCsv(p["exclude"]);
+                            if (!ex.empty())
+                                q += "|exclude=" + ex;
+                        }
                         act.name = "json attackpick::" + q;
                     }
                     else if (shape == "move_to_target")
@@ -863,6 +1065,150 @@ void RaidJsonRuleSet::Load()
                         if (!boss.empty())
                             q += "|boss=" + boss;
                         act.name = "json posboss::" + q;
+                    }
+                    else if (shape == "avoid_aoe_ground" || shape == "move_out_of_spell")
+                    {
+                        std::string spells = p.contains("spells") ? JsonListToCsv(p["spells"])
+                                           : (p.contains("spell") ? JsonListToCsv(p["spell"]) : "");
+                        float radius = p.value("radius", 8.0f);
+                        uint32 interval = p.value("min_interval", 700u);
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), "radius=%.2f|interval=%u", radius, interval);
+                        std::string q = buf;
+                        if (!spells.empty())
+                            q = "spells=" + spells + "|" + q;
+                        act.name = "json avoidground::" + q;
+                    }
+                    else if (shape == "coordinated_cd" || shape == "request_cd")
+                    {
+                        std::string spells = p.contains("spells") ? JsonListToCsv(p["spells"]) : "";
+                        if (spells.empty())
+                        {
+                            errors.push_back(fname + ": coordinated_cd needs params.spells");
+                            continue;
+                        }
+                        std::string channel = p.value("channel", std::string("raid_cd"));
+                        std::string target = p.value("target", std::string("self"));
+                        uint32 dur = p.value("duration_ms", 10000u);
+                        uint32 gap = p.value("gap_ms", 8000u);
+                        std::string callout = p.value("callout", std::string());
+                        std::string q = "channel=" + channel + "|spells=" + spells + "|target=" + target +
+                                        "|dur=" + std::to_string(dur) + "|gap=" + std::to_string(gap);
+                        if (!callout.empty())
+                            q += "|callout=" + callout;
+                        act.name = "json coordcd::" + q;
+                    }
+                    else if (shape == "cast_on_unit")
+                    {
+                        std::string spells = p.contains("spells") ? JsonListToCsv(p["spells"])
+                                           : (p.contains("spell") ? JsonListToCsv(p["spell"]) : "");
+                        if (spells.empty())
+                        {
+                            errors.push_back(fname + ": cast_on_unit needs params.spells (or params.spell)");
+                            continue;
+                        }
+                        std::string target = p.contains("target") ? JsonListToCsv(p["target"]) : std::string("boss");
+                        std::string boss = p.value("boss", fileBoss);
+                        std::string aura = p.value("target_aura", p.value("aura", std::string()));
+                        bool auraHas = p.value("aura_present", true);
+                        std::string detect = p.value("detect", std::string("nearest"));
+                        float range = p.value("max_range", p.value("range", 35.0f));
+                        std::string slot = p.value("claim_slot", std::string());
+                        uint32 ttl = p.value("claim_ttl_ms", 3000u);
+                        bool move = p.value("move_to_range", true);
+                        char rbuf[32];
+                        std::snprintf(rbuf, sizeof(rbuf), "%.2f", range);
+                        std::string q = "spells=" + spells + "|target=" + target + "|detect=" + detect +
+                                        "|range=" + rbuf + "|ttl=" + std::to_string(ttl) +
+                                        "|move=" + (move ? "1" : "0");
+                        if (!boss.empty())
+                            q += "|boss=" + boss;
+                        if (!aura.empty())
+                            q += "|aura=" + aura + "|has=" + (auraHas ? "1" : "0");
+                        if (!slot.empty())
+                            q += "|slot=" + slot;
+                        act.name = "json castunit::" + q;
+                    }
+                    else if (shape == "charm_and_cast")
+                    {
+                        std::string add = p.contains("add") ? JsonListToCsv(p["add"]) : "";
+                        std::string petSpell = p.contains("pet_spell") ? JsonListToCsv(p["pet_spell"]) : "";
+                        if (add.empty() || petSpell.empty())
+                        {
+                            errors.push_back(fname + ": charm_and_cast needs params.add and params.pet_spell");
+                            continue;
+                        }
+                        std::string charmSpell = p.value("charm_spell", std::string("mind control"));
+                        std::string target = p.value("target", std::string("boss"));
+                        std::string boss = p.value("boss", fileBoss);
+                        float range = p.value("cast_range", 10.0f);
+                        uint32 ttl = p.value("claim_ttl_ms", 15000u);
+                        char rbuf[32];
+                        std::snprintf(rbuf, sizeof(rbuf), "%.2f", range);
+                        std::string q = "add=" + add + "|charm=" + charmSpell + "|petspell=" + petSpell +
+                                        "|target=" + target + "|range=" + rbuf + "|ttl=" + std::to_string(ttl);
+                        if (!boss.empty())
+                            q += "|boss=" + boss;
+                        act.name = "json charmcast::" + q;
+                    }
+                    else if (shape == "park_add" || shape == "hold_target")
+                    {
+                        std::string add = p.contains("add") ? JsonListToCsv(p["add"]) : "";
+                        if (add.empty())
+                        {
+                            errors.push_back(fname + ": park_add needs params.add");
+                            continue;
+                        }
+                        std::string boss = p.value("boss", fileBoss);
+                        bool hasPos = p.contains("x") && p.contains("y");
+                        float x = p.value("x", 0.0f);
+                        float y = p.value("y", 0.0f);
+                        float z = p.value("z", 0.0f);
+                        float offset = p.value("offset_from_boss", p.value("offset", 25.0f));
+                        float angle = p.value("angle", 3.14159f);
+                        bool taunt = p.value("taunt", true);
+                        int tankIdx = p.value("tank_index", -1);
+                        char buf[160];
+                        std::snprintf(buf, sizeof(buf),
+                                      "|haspos=%d|x=%.3f|y=%.3f|z=%.3f|offset=%.2f|angle=%.4f|taunt=%d|index=%d",
+                                      hasPos ? 1 : 0, x, y, z, offset, angle, taunt ? 1 : 0, tankIdx);
+                        std::string q = "add=" + add + buf;
+                        if (!boss.empty())
+                            q += "|boss=" + boss;
+                        act.name = "json parkadd::" + q;
+                    }
+                    else if (shape == "seek_object")
+                    {
+                        std::string obj = p.contains("object") ? JsonListToCsv(p["object"]) : "";
+                        if (obj.empty())
+                        {
+                            errors.push_back(fname + ": seek_object needs params.object");
+                            continue;
+                        }
+                        std::string kind = p.value("kind", std::string("go"));
+                        float range = p.value("range", 60.0f);
+                        float dist = p.value("distance", 2.5f);
+                        bool hold = p.value("hold", false);
+                        char buf[80];
+                        std::snprintf(buf, sizeof(buf), "|kind=%s|range=%.2f|dist=%.2f|hold=%d",
+                                      kind.c_str(), range, dist, hold ? 1 : 0);
+                        act.name = "json seekobj::obj=" + obj + buf;
+                    }
+                    else if (shape == "avoid_object")
+                    {
+                        std::string obj = p.contains("object") ? JsonListToCsv(p["object"]) : "";
+                        if (obj.empty())
+                        {
+                            errors.push_back(fname + ": avoid_object needs params.object");
+                            continue;
+                        }
+                        std::string kind = p.value("kind", std::string("go"));
+                        float radius = p.value("radius", 8.0f);
+                        uint32 interval = p.value("min_interval", 700u);
+                        char buf[80];
+                        std::snprintf(buf, sizeof(buf), "|kind=%s|radius=%.2f|interval=%u",
+                                      kind.c_str(), radius, interval);
+                        act.name = "json avoidobj::obj=" + obj + buf;
                     }
                     else
                     {

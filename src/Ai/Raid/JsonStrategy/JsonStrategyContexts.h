@@ -1,9 +1,9 @@
 /*
  * JSON-driven raid strategy — factory contexts.
  *
- * Registers the data-driven strategy ("json-raid") plus the generic Level-2
- * shape names ("json orbit", "json encounter") so the engine can resolve them
- * by name. Added to the shared context lists in BuildShared*Contexts.cpp.
+ * Registers the data-driven strategy ("json-raid") plus all generic Level-2
+ * trigger and action shape factories. Added to the shared context lists in
+ * BuildShared*Contexts.cpp.
  */
 #ifndef _PLAYERBOT_JSONSTRATEGYCONTEXTS_H
 #define _PLAYERBOT_JSONSTRATEGYCONTEXTS_H
@@ -44,6 +44,14 @@ public:
         creators["json posboss"] = &JsonStrategyActionContext::json_posboss;
         creators["json snarearea"] = &JsonStrategyActionContext::json_snarearea;
         creators["json tankswap"] = &JsonStrategyActionContext::json_tankswap;
+        // Phase 3 actions
+        creators["json avoidground"] = &JsonStrategyActionContext::json_avoidground;
+        creators["json coordcd"] = &JsonStrategyActionContext::json_coordcd;
+        creators["json castunit"] = &JsonStrategyActionContext::json_castunit;
+        creators["json charmcast"] = &JsonStrategyActionContext::json_charmcast;
+        creators["json parkadd"] = &JsonStrategyActionContext::json_parkadd;
+        creators["json seekobj"] = &JsonStrategyActionContext::json_seekobj;
+        creators["json avoidobj"] = &JsonStrategyActionContext::json_avoidobj;
     }
 
 private:
@@ -57,6 +65,13 @@ private:
     static Action* json_posboss(PlayerbotAI* ai) { return new JsonPositionVsBossAction(ai); }
     static Action* json_snarearea(PlayerbotAI* ai) { return new JsonSnareAreaAction(ai); }
     static Action* json_tankswap(PlayerbotAI* ai) { return new JsonTankSwapAction(ai); }
+    static Action* json_avoidground(PlayerbotAI* ai) { return new JsonAvoidAoeGroundAction(ai); }
+    static Action* json_coordcd(PlayerbotAI* ai) { return new JsonCoordinatedCdAction(ai); }
+    static Action* json_castunit(PlayerbotAI* ai) { return new JsonCastOnUnitAction(ai); }
+    static Action* json_charmcast(PlayerbotAI* ai) { return new JsonCharmAndCastAction(ai); }
+    static Action* json_parkadd(PlayerbotAI* ai) { return new JsonParkAddAction(ai); }
+    static Action* json_seekobj(PlayerbotAI* ai) { return new JsonSeekObjectAction(ai); }
+    static Action* json_avoidobj(PlayerbotAI* ai) { return new JsonAvoidObjectAction(ai); }
 };
 
 class JsonStrategyTriggerContext : public NamedObjectContext<Trigger>
@@ -73,6 +88,13 @@ public:
         creators["json engage"] = &JsonStrategyTriggerContext::json_engage;
         creators["json targetvictim"] = &JsonStrategyTriggerContext::json_targetvictim;
         creators["json scoped"] = &JsonStrategyTriggerContext::json_scoped;
+        // Phase 3 triggers
+        creators["json bosshp"] = &JsonStrategyTriggerContext::json_bosshp;
+        creators["json unitaura"] = &JsonStrategyTriggerContext::json_unitaura;
+        creators["json bosscast"] = &JsonStrategyTriggerContext::json_bosscast;
+        creators["json tanklowhp"] = &JsonStrategyTriggerContext::json_tanklowhp;
+        creators["json raidlowhp"] = &JsonStrategyTriggerContext::json_raidlowhp;
+        creators["json addalive"] = &JsonStrategyTriggerContext::json_addalive;
     }
 
 private:
@@ -85,6 +107,12 @@ private:
     static Trigger* json_engage(PlayerbotAI* ai) { return new JsonManualEngageTrigger(ai); }
     static Trigger* json_targetvictim(PlayerbotAI* ai) { return new JsonTargetVictimTrigger(ai); }
     static Trigger* json_scoped(PlayerbotAI* ai) { return new JsonScopedTrigger(ai); }
+    static Trigger* json_bosshp(PlayerbotAI* ai) { return new JsonBossHpTrigger(ai); }
+    static Trigger* json_unitaura(PlayerbotAI* ai) { return new JsonUnitAuraTrigger(ai); }
+    static Trigger* json_bosscast(PlayerbotAI* ai) { return new JsonBossCastTrigger(ai); }
+    static Trigger* json_tanklowhp(PlayerbotAI* ai) { return new JsonTankLowHpTrigger(ai); }
+    static Trigger* json_raidlowhp(PlayerbotAI* ai) { return new JsonRaidLowHpTrigger(ai); }
+    static Trigger* json_addalive(PlayerbotAI* ai) { return new JsonAddAliveTrigger(ai); }
 };
 
 #endif

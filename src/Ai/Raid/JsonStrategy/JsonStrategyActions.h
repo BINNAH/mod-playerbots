@@ -37,6 +37,7 @@ public:
         : RotateAroundTheCenterPointAction(ai, "json orbit", 0.0f, 0.0f, 40.0f, 16) {}
 
     void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
     bool isUseful() override { return _valid; }
     uint32 GetCurrWaypoint() override;
     std::string const getName() override { return "json orbit::" + qualifier; }
@@ -165,6 +166,8 @@ public:
 
 private:
     std::string _targetsCsv;
+    std::vector<std::string> _targetTokens;
+    std::vector<std::string> _excludeTokens;
     std::string _boss;
     bool _nearestDetect = false;  // scan nearby NPCs (off-threat) vs the threat list
     bool _nearestSelect = false;  // pick the closest match vs the lowest-health match
@@ -393,6 +396,174 @@ private:
     // Per-bot phase clock (see Execute).
     uint32 _phaseStartMs = 0;
     uint32 _lastSeenMs = 0;
+};
+
+// Shape "avoid_aoe_ground" (alias "move_out_of_spell"): proactively scans
+// nearby hostile DynamicObjects (Rain of Fire, Void Zones, Defile, etc.) and
+// moves the bot outside their radius BEFORE waiting to take aura ticks.
+// Qualifier: "spells=<csv-optional>|radius=<f>|interval=<ms>".
+class JsonAvoidAoeGroundAction : public MovementAction, public Qualified
+{
+public:
+    JsonAvoidAoeGroundAction(PlayerbotAI* ai) : MovementAction(ai, "json avoidground") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override { return true; }
+    std::string const getName() override { return "json avoidground::" + qualifier; }
+
+private:
+    std::vector<std::string> _spellTokens;
+    float  _minRadius = 8.0f;
+    uint32 _minInterval = 700;
+};
+
+// Shape "coordinated_cd" (alias "request_cd"): requests the next ready cooldown
+// on a named RaidCoordinator channel (e.g. "tank_defensive", "tank_external",
+// "raid_cd") so tanks and healers stagger CDs instead of overlapping them.
+// Qualifier: "channel=<name>|spells=<csv>|target=<self|maintank|lowest_tank|lowest_raid>|dur=<ms>|gap=<ms>|callout=<text>".
+class JsonCoordinatedCdAction : public Action, public Qualified
+{
+public:
+    JsonCoordinatedCdAction(PlayerbotAI* ai) : Action(ai, "json coordcd") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override { return !_spells.empty(); }
+    std::string const getName() override { return "json coordcd::" + qualifier; }
+
+private:
+    std::string _channel;
+    std::vector<std::string> _spells;
+    std::string _targetMode;
+    uint32 _durationMs = 10000;
+    uint32 _gapMs = 8000;
+    std::string _callout;
+};
+
+// Shape "cast_on_unit": cast one of `spells` on a resolved target (boss,
+// maintank, offtank, self, lowest_tank, lowest_raid, debuffed, casting, or
+// named creature), optionally coordinated via a RaidCoordinator claim slot.
+// Qualifier: "spells=<csv>|target=<spec>|aura=<opt>|has=<1|0>|detect=<nearest|threat>|range=<f>|slot=<opt>|ttl=<ms>|move=<1|0>|boss=<name>".
+class JsonCastOnUnitAction : public MovementAction, public Qualified
+{
+public:
+    JsonCastOnUnitAction(PlayerbotAI* ai) : MovementAction(ai, "json castunit") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override { return !_spells.empty(); }
+    std::string const getName() override { return "json castunit::" + qualifier; }
+
+private:
+    Unit* ResolveTarget();
+
+    std::vector<std::string> _spells;
+    std::string _targetSpec;
+    std::string _boss;
+    std::string _aura;
+    bool   _auraPresent = true;
+    bool   _nearestDetect = true;
+    float  _maxRange = 35.0f;
+    std::string _claimSlot;
+    uint32 _claimTtlMs = 3000;
+    bool   _moveToRange = true;
+};
+
+// Shape "charm_and_cast": RaidCoordinator-claimed Mind Control (or charm spell)
+// on a named add, walks the charmed creature into range of target (default boss),
+// and casts its special ability (e.g. Naxxramas Worshipper -> Widow's Embrace
+// on Grand Widow Faerlina, or Understudy -> Taunt/Bone Barrier on Razuvious).
+// Qualifier: "add=<name-or-entry>|charm=<spell>|petspell=<name-or-id>|target=<boss|self|name>|boss=<name>|range=<f>|ttl=<ms>".
+class JsonCharmAndCastAction : public MovementAction, public Qualified
+{
+public:
+    JsonCharmAndCastAction(PlayerbotAI* ai) : MovementAction(ai, "json charmcast") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override { return !_add.empty() && !_petSpell.empty(); }
+    std::string const getName() override { return "json charmcast::" + qualifier; }
+
+private:
+    uint32 ResolvePetSpellId(Unit* charm, Unit* target) const;
+
+    std::string _add;
+    std::string _addLower;
+    std::string _charmSpell;
+    std::string _petSpell;
+    bool   _petSpellIsId = false;
+    uint32 _petSpellId = 0;
+    std::string _targetSpec;
+    std::string _boss;
+    float  _castRange = 10.0f;
+    uint32 _claimTtlMs = 15000;
+};
+
+// Shape "park_add" (alias "hold_target"): off-tank picks up named add(s), taunts
+// loose ones, and parks them at a fixed coordinate OR at an offset away from the
+// boss so DPS don't cleave them down (e.g. Faerlina's Worshippers).
+// Qualifier: "add=<csv>|boss=<name>|x=<f>|y=<f>|z=<f>|haspos=<0|1>|offset=<f>|angle=<f>|taunt=<1|0>|index=<int>".
+class JsonParkAddAction : public AttackAction, public Qualified
+{
+public:
+    JsonParkAddAction(PlayerbotAI* ai) : AttackAction(ai, "json parkadd") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override { return !_addTokens.empty(); }
+    std::string const getName() override { return "json parkadd::" + qualifier; }
+
+private:
+    std::vector<std::string> _addTokens;
+    std::string _boss;
+    bool  _hasPos = false;
+    float _x = 0.0f;
+    float _y = 0.0f;
+    float _z = 0.0f;
+    float _offset = 25.0f;
+    float _angle = 3.14159265f;
+    bool  _taunt = true;
+    int   _tankIndex = -1;
+};
+
+// Shape "seek_object": move toward nearest matching GameObject or NPC (Ice Blocks, Spores, Portals).
+// Qualifier: "obj=<name-or-entry>|kind=<go|npc>|range=<f>|dist=<f>|hold=<0|1>".
+class JsonSeekObjectAction : public MovementAction, public Qualified
+{
+public:
+    JsonSeekObjectAction(PlayerbotAI* ai) : MovementAction(ai, "json seekobj") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override { return !_objToken.empty(); }
+    std::string const getName() override { return "json seekobj::" + qualifier; }
+
+private:
+    std::string _objToken;
+    bool  _isNpc = false;
+    float _searchRange = 60.0f;
+    float _stopDist = 2.5f;
+    bool  _hold = false;
+};
+
+// Shape "avoid_object": flee from nearest matching GameObject or NPC within `radius`.
+// Qualifier: "obj=<name-or-entry>|kind=<go|npc>|radius=<f>|interval=<ms>".
+class JsonAvoidObjectAction : public MovementAction, public Qualified
+{
+public:
+    JsonAvoidObjectAction(PlayerbotAI* ai) : MovementAction(ai, "json avoidobj") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override { return !_objToken.empty(); }
+    std::string const getName() override { return "json avoidobj::" + qualifier; }
+
+private:
+    std::string _objToken;
+    bool   _isNpc = false;
+    float  _radius = 8.0f;
+    uint32 _minInterval = 700;
 };
 
 #endif

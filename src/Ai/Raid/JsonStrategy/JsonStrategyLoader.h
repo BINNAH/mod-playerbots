@@ -126,6 +126,11 @@ public:
     // valid files still load). Safe to call repeatedly (live reload).
     void Load();
 
+    // Optional runtime directory override (e.g. for `.rsim start ... stratdir=...`
+    // blind progression lab). Empty string reverts to `RaidJson.Dir` config.
+    void SetDirOverride(std::string const& dir) { _dirOverride = dir; }
+    std::string const& DirOverride() const { return _dirOverride; }
+
     std::vector<JsonResolvedRule> const& Rules() const { return _rules; }
     std::vector<JsonResolvedSuppress> const& SuppressRules() const { return _suppress; }
 
@@ -151,6 +156,7 @@ private:
     std::vector<JsonResolvedSuppress> _suppress;
     std::set<std::string> _bosses;  // lowercased file boss names (pull targets)
     std::string _sourceDir;
+    std::string _dirOverride;
     uint32 _fileCount = 0;
     std::vector<std::string> _errors;
     bool _loadedOnce = false;

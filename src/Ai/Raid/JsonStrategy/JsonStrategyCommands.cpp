@@ -3,6 +3,7 @@
 #include "Group.h"
 #include "JsonStrategyLoader.h"
 #include "Playerbots.h"
+#include "RaidCoordinator.h"
 
 #include <algorithm>
 #include <cctype>
@@ -299,6 +300,7 @@ bool RaidJsonCommandScript::HandlePullCommand(ChatHandler* handler, Acore::ChatC
     // IsInCombat() flag, so the stale `_everReached` survived and tanks went to
     // the WRONG add on the next pull (e.g. OT to Stalagg instead of Feugen).
     RaidJsonMode::instance().RecordPull();
+    RaidCoordinatorMgr::instance().ResetInstance(master->GetMapId(), master->GetInstanceId());
 
     // Set the active boss for every owned bot. This is the ONE gate the `json
     // scoped` wrapper checks: only this boss's rules run; every other boss's rules

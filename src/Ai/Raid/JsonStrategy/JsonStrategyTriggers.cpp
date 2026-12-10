@@ -1,35 +1,59 @@
 #include "JsonStrategyTriggers.h"
 
-#include "JsonStrategyLoader.h"  // RaidJsonMode (manual_engage flag)
+#include "JsonStrategyLoader.h"
 #include "JsonStrategyShapeUtil.h"
 #include "Playerbots.h"
+#include "RaidCoordinator.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 
-static bool IEquals(std::string a, std::string b)
+static std::string ToLowerStr(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return s;
+}
+
+static bool IEquals(std::string const& a, std::string const& b)
 {
     if (a.size() != b.size())
         return false;
-    std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-    std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-    return a == b;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    return true;
 }
 
-// True while `boss` is mid-cast on a (generic or channeled) spell named `name`.
-// Lets a phase react at cast-start, before the resulting aura is applied.
-static bool BossCastingNamed(Unit* boss, std::string const& name)
+static bool IsAllDigits(std::string const& s)
 {
+    return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+}
+
+// True while `boss` is mid-cast on a (generic or channeled) spell matching `token` (name or numeric id).
+static bool UnitCastingToken(Unit* unit, std::string const& token)
+{
+    if (!unit || token.empty())
+        return false;
+    bool isId = IsAllDigits(token);
+    uint32 id = isId ? (uint32)std::strtoul(token.c_str(), nullptr, 10) : 0;
+
     for (CurrentSpellTypes slot : {CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL})
     {
-        if (Spell* spell = boss->GetCurrentSpell(slot))
+        if (Spell* spell = unit->GetCurrentSpell(slot))
         {
             if (SpellInfo const* info = spell->GetSpellInfo())
             {
-                if (IEquals(std::string(info->SpellName[0]), name))
+                if (isId)
+                {
+                    if (info->Id == id)
+                        return true;
+                }
+                else if (IEquals(std::string(info->SpellName[0]), token))
+                {
                     return true;
+                }
             }
         }
     }
@@ -55,14 +79,7 @@ static bool RoleToken(PlayerbotAI* botAI, Player* bot, std::string const& role)
     return false;
 }
 
-// Match `bot` against a comma-separated role list. Positive tokens are OR-ed (at
-// least one must match); tokens prefixed with `!` are EXCLUSIONS, AND-ed in (each
-// must be false). This is essential because the predicates overlap: IsMelee is just
-// !IsRanged, so a melee TANK is `melee` too -- without `!tank` a `"melee"` rule also
-// catches both tanks, and on Thaddius the main tank then matched both `maintank`
-// (-> Stalagg, left) and `melee` (-> Feugen, right) and ping-ponged through center.
-// So "melee DPS only" is `"melee,!tank,!healer"`. A list of only exclusions (e.g.
-// `"!tank"`) matches anyone who trips none of them. Empty list = match all.
+// Match `bot` against a comma-separated role list. Positive tokens OR-ed, `!` tokens AND-ed exclusions.
 static bool RoleMatches(PlayerbotAI* botAI, Player* bot, std::string const& roleCsv)
 {
     if (roleCsv.empty())
@@ -80,7 +97,7 @@ static bool RoleMatches(PlayerbotAI* botAI, Player* bot, std::string const& role
         if (negate)
         {
             if (match)
-                return false;  // a forbidden role -> reject outright
+                return false;
         }
         else
         {
@@ -89,30 +106,21 @@ static bool RoleMatches(PlayerbotAI* botAI, Player* bot, std::string const& role
                 positiveHit = true;
         }
     }
-    // Passed every exclusion; require a positive hit only if positives were listed.
     return !hasPositive || positiveHit;
 }
 
-// Stable role-split partition. `split` is "i/n": divide the BOTS in the group that
-// match `role` into n contiguous partitions (by the group's member order, which is
-// stable across ticks) and fire only for the i-th (1-indexed). This sends one role
-// to two targets -- e.g. healers `split:"1/2"` -> left add, `split:"2/2"` -> right --
-// which a single role token can't express. Each member is classified with its OWN
-// bot AI, so the human (no PlayerbotAI) isn't counted and the BOTS divide evenly.
-// Dead bots still count (the side assignment stays put when someone dies, instead of
-// the survivors re-shuffling sides mid-fight). Returns true (no-op) when `split` is
-// absent or malformed.
+// Stable role-split partition ("i/n").
 static bool RoleSplitMatches(Player* bot, std::string const& role, std::string const& split)
 {
     if (split.empty())
         return true;
     int idx = 0, parts = 0;
     if (std::sscanf(split.c_str(), "%d/%d", &idx, &parts) != 2 || parts < 1 || idx < 1 || idx > parts)
-        return true;  // malformed -> don't filter
+        return true;
 
     Group* group = bot->GetGroup();
     if (!group)
-        return idx == 1;  // ungrouped lone bot takes the first partition
+        return idx == 1;
 
     int myRank = -1, count = 0;
     for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
@@ -129,12 +137,9 @@ static bool RoleSplitMatches(Player* bot, std::string const& role, std::string c
     }
     if (myRank < 0 || count == 0)
         return false;
-    // Contiguous partitioning: rank r of c -> partition floor(r*parts/c), 0-based.
     return ((myRank * parts) / count) + 1 == idx;
 }
 
-// Match `bot` against a comma-separated class list (OR semantics). Empty = any.
-// Lets a rule target e.g. only mages/hunters (the Gluth chow kiters).
 static bool ClassMatches(Player* bot, std::string const& classCsv)
 {
     if (classCsv.empty())
@@ -154,20 +159,15 @@ static bool ClassMatches(Player* bot, std::string const& classCsv)
     return false;
 }
 
-// Match `unit` against `token`: an all-digit token compares the creature entry
-// id, anything else the (case-insensitive) creature name. (Mirrors the same
-// helper in JsonStrategyActions.cpp; kept file-local to each translation unit.)
 static bool MatchesNameOrEntry(PlayerbotAI* botAI, Unit* unit, std::string const& token)
 {
     if (token.empty())
         return false;
-    if (token.find_first_not_of("0123456789") == std::string::npos)
+    if (IsAllDigits(token))
         return unit->GetEntry() == (uint32)std::strtoul(token.c_str(), nullptr, 10);
     return botAI->EqualLowercaseName(unit->GetName(), token);
 }
 
-// First living NPC matching `token` in an already-fetched proximity list (which
-// is distance-sorted, so first ~= nearest). Threat-independent. nullptr if none.
 static Unit* FindNearbyNamed(PlayerbotAI* botAI, GuidVector const& npcs, std::string const& token)
 {
     if (token.empty())
@@ -181,18 +181,15 @@ static Unit* FindNearbyNamed(PlayerbotAI* botAI, GuidVector const& npcs, std::st
     return nullptr;
 }
 
-// "Is `boss` the active encounter for this bot?" — the boss-scope predicate used
-// by JsonScopedTrigger to keep one boss's rules out of another's.
-//
-// RESOLVER: EXPLICIT active-boss selection. `.rjson pull <boss>` (by name or by
-// the caller's target) records the chosen boss per bot; a rule fires only while
-// its file boss equals that selection. This is deliberately NOT proximity- or
-// threat-inferred: an idle swap tank standing off the boss, or a non-targetable
-// boss like Thaddius during his adds phase, both broke presence-inference -- the
-// rules silently went inert. Explicit selection is unambiguous and lets the
-// leader say exactly which fight is live. `.rjson off`/`stop` clears it.
-//
-// Empty `boss` = an unscoped file (no top-level `boss`) -> always active.
+static Unit* FindBossUnit(PlayerbotAI* botAI, AiObjectContext* context, std::string const& boss, bool nearestDetect)
+{
+    if (boss.empty())
+        return nullptr;
+    if (nearestDetect)
+        return FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), boss);
+    return AI_VALUE2(Unit*, "find target", boss);
+}
+
 static bool JsonBossActive(Player* bot, std::string const& boss)
 {
     if (boss.empty())
@@ -201,78 +198,125 @@ static bool JsonBossActive(Player* bot, std::string const& boss)
     return !active.empty() && IEquals(active, boss);
 }
 
-bool JsonEncounterActiveTrigger::IsActive()
+// ---------------------------------------------------------------------------
+// encounter_active (cached Qualify + RaidCoordinator sync + HP%/split gates)
+// ---------------------------------------------------------------------------
+void JsonEncounterActiveTrigger::Qualify(std::string const qual)
 {
-    if (qualifier.empty())
-        return false;
+    Qualified::Qualify(qual);
+    _boss.clear();
+    _bossLower.clear();
+    _role.clear();
+    _klass.clear();
+    _split.clear();
+    _nearestDetect = false;
+    _aura.clear();
+    _haveAura = false;
+    _requirePresent = true;
+    _includeCast = true;
+    _selfAura.clear();
+    _haveSelfAura = false;
+    _selfRequirePresent = true;
+    _hpBelow = 100.0f;
+    _hpAbove = 0.0f;
+    _checkHpBelow = false;
+    _checkHpAbove = false;
+    _checkBossVictim = false;
+    _requireBossVictim = false;
 
-    std::string boss, role, klass, aura, selfAura, detect;
-    bool requirePresent = true;
-    bool haveAura = false;
-    bool includeCast = true;
-    bool selfRequirePresent = true;
-    bool haveSelfAura = false;
+    if (qual.empty())
+        return;
 
-    if (qualifier.find('=') == std::string::npos)
+    if (qual.find('=') == std::string::npos)
     {
-        // Bare boss name (back-compat / simplest form).
-        boss = qualifier;
+        _boss = qual;
     }
     else
     {
-        boss = JsonKv(qualifier, "boss");
-        role = JsonKv(qualifier, "role");
-        klass = JsonKv(qualifier, "class");
-        detect = JsonKv(qualifier, "detect");
-        aura = JsonKv(qualifier, "aura");
-        if (!aura.empty())
+        _boss = JsonKv(qual, "boss");
+        _role = JsonKv(qual, "role");
+        _klass = JsonKv(qual, "class");
+        _split = JsonKv(qual, "split");
+        _nearestDetect = (JsonKv(qual, "detect") == "nearest");
+
+        _aura = JsonKv(qual, "aura");
+        if (!_aura.empty())
         {
-            haveAura = true;
-            requirePresent = JsonKv(qualifier, "has", "1") != "0";
-            includeCast = JsonKv(qualifier, "cast", "1") != "0";
+            _haveAura = true;
+            _requirePresent = JsonKv(qual, "has", "1") != "0";
+            _includeCast = JsonKv(qual, "cast", "1") != "0";
         }
-        // Self-aura phase gate: an aura on the BOT (not the boss) — e.g. carrying
-        // Mutating Injection / a polarity charge / a spore. The C++ analog is a
-        // HasAuraTrigger/HasNoAuraTrigger on self (MutatingInjection*Trigger).
-        selfAura = JsonKv(qualifier, "self");
-        if (!selfAura.empty())
+        _selfAura = JsonKv(qual, "self");
+        if (!_selfAura.empty())
         {
-            haveSelfAura = true;
-            selfRequirePresent = JsonKv(qualifier, "selfhas", "1") != "0";
+            _haveSelfAura = true;
+            _selfRequirePresent = JsonKv(qual, "selfhas", "1") != "0";
+        }
+        std::string hpb = JsonKv(qual, "hpbelow");
+        if (!hpb.empty())
+        {
+            _hpBelow = (float)std::atof(hpb.c_str());
+            _checkHpBelow = true;
+        }
+        std::string hpa = JsonKv(qual, "hpabove");
+        if (!hpa.empty())
+        {
+            _hpAbove = (float)std::atof(hpa.c_str());
+            _checkHpAbove = true;
+        }
+        std::string bv = JsonKv(qual, "victim");
+        if (!bv.empty())
+        {
+            _checkBossVictim = true;
+            _requireBossVictim = (bv != "0");
         }
     }
+    _bossLower = ToLowerStr(_boss);
+}
 
-    if (boss.empty())
+bool JsonEncounterActiveTrigger::IsActive()
+{
+    if (_boss.empty())
         return false;
 
-    // detect=nearest finds the boss by a proximity scan instead of the threat
-    // list, so the rule fires even for a bot that never threatens him (a kiter /
-    // off-tank who only ever touches the adds). Default stays threat-based.
-    Unit* bossUnit = (detect == "nearest")
-        ? FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), boss)
-        : AI_VALUE2(Unit*, "find target", boss);
+    Unit* bossUnit = FindBossUnit(botAI, context, _boss, _nearestDetect);
     if (!bossUnit)
         return false;
 
-    if (!RoleMatches(botAI, bot, role))
+    // Keep RaidCoordinator synced with live boss state on every active observation
+    RaidCoordinatorMgr::instance().GetFor(bot).ObserveBoss(bossUnit, _bossLower, RaidJsonMode::instance().PullEpoch());
+
+    if (!RoleMatches(botAI, bot, _role))
         return false;
 
-    if (!ClassMatches(bot, klass))
+    if (!ClassMatches(bot, _klass))
         return false;
 
-    if (haveAura)
+    if (!_split.empty() && !RoleSplitMatches(bot, _role, _split))
+        return false;
+
+    if (_checkHpBelow && bossUnit->GetHealthPct() > _hpBelow)
+        return false;
+    if (_checkHpAbove && bossUnit->GetHealthPct() < _hpAbove)
+        return false;
+    if (_checkBossVictim)
     {
-        // Count the phase as "present" from the moment the boss starts casting
-        // it (not just once the aura lands), so the raid reacts on cast-start.
-        bool present = botAI->HasAura(aura, bossUnit) || (includeCast && BossCastingNamed(bossUnit, aura));
-        if (present != requirePresent)
+        bool isVictim = (bossUnit->GetVictim() == bot);
+        if (isVictim != _requireBossVictim)
             return false;
     }
 
-    if (haveSelfAura)
+    if (_haveAura)
     {
-        bool present = botAI->HasAura(selfAura, bot);
-        if (present != selfRequirePresent)
+        bool present = botAI->HasAura(_aura, bossUnit) || (_includeCast && UnitCastingToken(bossUnit, _aura));
+        if (present != _requirePresent)
+            return false;
+    }
+
+    if (_haveSelfAura)
+    {
+        bool present = botAI->HasAura(_selfAura, bot);
+        if (present != _selfRequirePresent)
             return false;
     }
 
@@ -280,35 +324,36 @@ bool JsonEncounterActiveTrigger::IsActive()
 }
 
 // ---------------------------------------------------------------------------
-// adds_near
+// adds_near (cached Qualify)
 // ---------------------------------------------------------------------------
+void JsonAddsNearTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _addTokens = JsonSplit(JsonKv(qual, "add"), ',');
+    _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
+    _boss = JsonKv(qual, "boss");
+    _range = (float)std::atof(JsonKv(qual, "range", "0").c_str());
+    _count = (uint32)std::strtoul(JsonKv(qual, "count", "1").c_str(), nullptr, 10);
+    _ofBoss = (JsonKv(qual, "of") == "boss");
+}
+
 bool JsonAddsNearTrigger::IsActive()
 {
-    std::string add = JsonKv(qualifier, "add");
-    if (add.empty())
-        return false;
-    // add may be a comma-joined union of names/entries (the loader encodes an
-    // array this way) -- a unit matching ANY token counts toward 'count'.
-    std::vector<std::string> addTokens = JsonSplit(add, ',');
-
-    if (!RoleMatches(botAI, bot, JsonKv(qualifier, "role")))
+    if (_addTokens.empty())
         return false;
 
-    if (!ClassMatches(bot, JsonKv(qualifier, "class")))
+    if (!RoleMatches(botAI, bot, _role))
         return false;
-
-    float range = (float)std::atof(JsonKv(qualifier, "range", "0").c_str());
-    uint32 count = (uint32)std::strtoul(JsonKv(qualifier, "count", "1").c_str(), nullptr, 10);
-    bool ofBoss = JsonKv(qualifier, "of") == "boss";
+    if (!ClassMatches(bot, _klass))
+        return false;
 
     GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
 
-    // Measure from the bot (of=self) or the boss (of=boss). The boss is found by
-    // proximity too, so this whole trigger is threat-independent.
     WorldObject* ref = bot;
-    if (ofBoss)
+    if (_ofBoss)
     {
-        Unit* bossUnit = FindNearbyNamed(botAI, npcs, JsonKv(qualifier, "boss"));
+        Unit* bossUnit = FindNearbyNamed(botAI, npcs, _boss);
         if (!bossUnit)
             return false;
         ref = bossUnit;
@@ -321,7 +366,7 @@ bool JsonAddsNearTrigger::IsActive()
         if (!unit || !unit->IsAlive())
             continue;
         bool matchesAdd = false;
-        for (std::string const& tok : addTokens)
+        for (std::string const& tok : _addTokens)
             if (MatchesNameOrEntry(botAI, unit, tok))
             {
                 matchesAdd = true;
@@ -329,38 +374,37 @@ bool JsonAddsNearTrigger::IsActive()
             }
         if (!matchesAdd)
             continue;
-        if (range > 0.0f && ref->GetExactDist2d(unit) > range)
+        if (_range > 0.0f && ref->GetExactDist2d(unit) > _range)
             continue;
-        if (++found >= count)
+        if (++found >= _count)
             return true;
     }
     return false;
 }
 
 // ---------------------------------------------------------------------------
-// aggro_by -- adds_near + a victim filter: only count adds CURRENTLY on me.
+// aggro_by (cached Qualify)
 // ---------------------------------------------------------------------------
+void JsonAggroByTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _addTokens = JsonSplit(JsonKv(qual, "add"), ',');
+    _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
+    _range = (float)std::atof(JsonKv(qual, "range", "0").c_str());
+    _count = (uint32)std::strtoul(JsonKv(qual, "count", "1").c_str(), nullptr, 10);
+}
+
 bool JsonAggroByTrigger::IsActive()
 {
-    std::string add = JsonKv(qualifier, "add");
-    if (add.empty())
-        return false;
-    // add may be a comma-joined union of names/entries (the loader encodes an
-    // array this way) -- a unit matching ANY token counts toward 'count'.
-    std::vector<std::string> addTokens = JsonSplit(add, ',');
-
-    if (!RoleMatches(botAI, bot, JsonKv(qualifier, "role")))
+    if (_addTokens.empty())
         return false;
 
-    if (!ClassMatches(bot, JsonKv(qualifier, "class")))
+    if (!RoleMatches(botAI, bot, _role))
+        return false;
+    if (!ClassMatches(bot, _klass))
         return false;
 
-    float range = (float)std::atof(JsonKv(qualifier, "range", "0").c_str());
-    uint32 count = (uint32)std::strtoul(JsonKv(qualifier, "count", "1").c_str(), nullptr, 10);
-
-    // Proximity scan (threat-independent): chow are never SetInCombatWithZone,
-    // so they are off the bot's attacker list -- enumerate by sight, then keep
-    // only the ones whose current victim is this bot.
     GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
 
     uint32 found = 0;
@@ -370,7 +414,7 @@ bool JsonAggroByTrigger::IsActive()
         if (!unit || !unit->IsAlive())
             continue;
         bool matchesAdd = false;
-        for (std::string const& tok : addTokens)
+        for (std::string const& tok : _addTokens)
             if (MatchesNameOrEntry(botAI, unit, tok))
             {
                 matchesAdd = true;
@@ -378,88 +422,93 @@ bool JsonAggroByTrigger::IsActive()
             }
         if (!matchesAdd)
             continue;
-        if (range > 0.0f && bot->GetExactDist2d(unit) > range)
+        if (_range > 0.0f && bot->GetExactDist2d(unit) > _range)
             continue;
         if (unit->GetVictim() != bot)
-            continue;  // alive & near, but not actually on ME -> skip
-        if (++found >= count)
+            continue;
+        if (++found >= _count)
             return true;
     }
     return false;
 }
 
 // ---------------------------------------------------------------------------
-// is_alive
+// is_alive (cached Qualify)
 // ---------------------------------------------------------------------------
+void JsonIsAliveTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _tokens = JsonSplit(JsonKv(qual, "targets"), ',');
+    _role = JsonKv(qual, "role");
+    _present = (JsonKv(qual, "present", "1") != "0");
+    _matchAll = (JsonKv(qual, "match", "any") == "all");
+}
+
 bool JsonIsAliveTrigger::IsActive()
 {
-    std::string targets = JsonKv(qualifier, "targets");
-    if (targets.empty())
+    if (_tokens.empty())
+        return false;
+    if (!RoleMatches(botAI, bot, _role))
         return false;
 
-    if (!RoleMatches(botAI, bot, JsonKv(qualifier, "role")))
-        return false;
-
-    bool present = JsonKv(qualifier, "present", "1") != "0";
-    bool matchAll = JsonKv(qualifier, "match", "any") == "all";
-
-    // Threat-based: "find target" walks GetThreatenedByMeList() matched by name --
-    // no LOS, no range cap, so this gate never flickers for a far / LOS-blocked
-    // bot the way the proximity adds_near does.
-    std::vector<std::string> tokens = JsonSplit(targets, ',');
     uint32 aliveCount = 0;
-    for (std::string const& tok : tokens)
+    for (std::string const& tok : _tokens)
     {
         Unit* u = AI_VALUE2(Unit*, "find target", tok);
         if (u && u->IsAlive())
             ++aliveCount;
     }
 
-    bool aliveCond = matchAll ? (aliveCount == tokens.size()) : (aliveCount >= 1);
-    return present ? aliveCond : !aliveCond;
+    bool aliveCond = _matchAll ? (aliveCount == _tokens.size()) : (aliveCount >= 1);
+    return _present ? aliveCond : !aliveCond;
 }
 
 // ---------------------------------------------------------------------------
-// target_hp_ahead
+// target_hp_ahead (cached Qualify)
 // ---------------------------------------------------------------------------
+void JsonTargetHpAheadTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _otherTokens = JsonSplit(JsonKv(qual, "others"), ',');
+    _below = (float)std::atof(JsonKv(qual, "below", "100").c_str());
+    _margin = (float)std::atof(JsonKv(qual, "margin", "0").c_str());
+}
+
 bool JsonTargetHpAheadTrigger::IsActive()
 {
-    std::string others = JsonKv(qualifier, "others");
-    if (others.empty())
+    if (_otherTokens.empty())
         return false;
 
     Unit* target = AI_VALUE(Unit*, "current target");
     if (!target)
         return false;
 
-    // Only throttle once my add is in the home stretch (the C++ multiplier's
-    // <=40% gate). Default 100 keeps it always active.
     float myHp = target->GetHealthPct();
-    float below = (float)std::atof(JsonKv(qualifier, "below", "100").c_str());
-    if (myHp > below)
+    if (myHp > _below)
         return false;
 
-    float margin = (float)std::atof(JsonKv(qualifier, "margin", "0").c_str());
-
-    // Threat-independent: read the OTHER adds by proximity, not the threat list,
-    // so a bot tanking/DPSing only one add can still compare to the other's HP.
     GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
-    for (std::string const& token : JsonSplit(others, ','))
+    for (std::string const& token : _otherTokens)
     {
         Unit* other = FindNearbyNamed(botAI, npcs, token);
-        if (other && other != target && other->GetHealthPct() >= myHp + margin)
+        if (other && other != target && other->GetHealthPct() >= myHp + _margin)
             return true;
     }
     return false;
 }
 
 // ---------------------------------------------------------------------------
-// target_victim
+// target_victim (cached Qualify)
 // ---------------------------------------------------------------------------
+void JsonTargetVictimTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _role = JsonKv(qual, "role");
+}
+
 bool JsonTargetVictimTrigger::IsActive()
 {
-    std::string role = JsonKv(qualifier, "role");
-    if (role.empty())
+    if (_role.empty())
         return false;
     Unit* target = AI_VALUE(Unit*, "current target");
     if (!target)
@@ -469,58 +518,42 @@ bool JsonTargetVictimTrigger::IsActive()
         return false;
     Player* vp = victim->ToPlayer();
     if (!vp)
-        return false;  // a pet/NPC has it -> not "handled by a <role>"
+        return false;
     PlayerbotAI* vai = GET_PLAYERBOT_AI(vp);
     if (!vai)
-        return false;  // the human (or any non-bot) -> let the taunt still recover the add
-    return RoleMatches(vai, vp, role);
+        return false;
+    return RoleMatches(vai, vp, _role);
 }
 
 // ---------------------------------------------------------------------------
-// manual_engage
+// manual_engage (cached Qualify)
 // ---------------------------------------------------------------------------
+void JsonManualEngageTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _role = JsonKv(qual, "role");
+    _split = JsonKv(qual, "split");
+    _add = JsonKv(qual, "add");
+    _range = (float)std::atof(JsonKv(qual, "range", "0").c_str());
+}
+
 bool JsonManualEngageTrigger::IsActive()
 {
-    // Only while the raid leader has called the pull (`.rjson pull <boss>`). The
-    // boss match itself is enforced by the `json scoped` wrapper this rule is
-    // always wrapped in (file boss == the pulled boss), so here we only confirm a
-    // pull is live at all.
     if (!RaidJsonMode::instance().IsEngaged(bot->GetGUID()))
         return false;
 
-    // NOTE: the pull stays active in combat ON PURPOSE; the hand-off to the in-combat
-    // C++ is done inside the `move_to_target` ACTION (its reached-latch), not here. An
-    // earlier `if (bot->IsInCombat()) return false;` here was wrong: a bot flagged in
-    // combat early (off-tank taunt / Static Field AoE) while still on the ramp lost
-    // its climb action and handed off to the C++ -- which can't climb -- and got stuck
-    // at the bottom. The latch hands off only once the bot has REACHED its add.
-
-    std::string role = JsonKv(qualifier, "role");
-    if (!RoleMatches(botAI, bot, role))
+    if (!RoleMatches(botAI, bot, _role))
         return false;
 
-    // Optional "i/n" split: divide same-role bots across two adds (e.g. healers
-    // half to each platform). Empty/malformed = no split.
-    if (!RoleSplitMatches(bot, role, JsonKv(qualifier, "split")))
+    if (!_split.empty() && !RoleSplitMatches(bot, _role, _split))
         return false;
 
-    // Optional add gate: only while the assigned add is alive AND (if `range` is
-    // set) within `range` yards. The proximity gate is the pathing fix: while the
-    // bot is FAR from its add it stays out of this rule, so it just FOLLOWS the
-    // master up the ramp (the navmesh can't path the long low->high climb on its
-    // own — it straight-lines through the slime — but follow rides the leader's
-    // route). It only breaks off to engage once you've led it close. It also
-    // auto-hands-off on Magnetic Pull: yanked away from its add, the bot drops
-    // out of range here and the in-combat nearest-pet rule retargets it to the
-    // add it was pulled onto. Detection is a proximity scan (threat-independent).
-    std::string add = JsonKv(qualifier, "add");
-    if (!add.empty())
+    if (!_add.empty())
     {
-        Unit* a = FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), add);
+        Unit* a = FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), _add);
         if (!a)
             return false;
-        float range = (float)std::atof(JsonKv(qualifier, "range", "0").c_str());
-        if (range > 0.0f && bot->GetExactDist2d(a) > range)
+        if (_range > 0.0f && bot->GetExactDist2d(a) > _range)
             return false;
     }
 
@@ -528,28 +561,39 @@ bool JsonManualEngageTrigger::IsActive()
 }
 
 // ---------------------------------------------------------------------------
-// pre_cast_window
+// pre_cast_window (RaidCoordinator-synchronized shared clock!)
 // ---------------------------------------------------------------------------
 void JsonPreCastWindowTrigger::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
     _boss = JsonKv(qual, "boss");
+    _bossLower = ToLowerStr(_boss);
     _spell = JsonKv(qual, "spell");
-    _spellIsId = !_spell.empty() && _spell.find_first_not_of("0123456789") == std::string::npos;
+    _spellIsId = IsAllDigits(_spell);
     _spellId = _spellIsId ? (uint32)std::strtoul(_spell.c_str(), nullptr, 10) : 0;
     _aura = JsonKv(qual, "aura");
     _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
     _interval = (uint32)std::strtoul(JsonKv(qual, "interval", "0").c_str(), nullptr, 10);
     _firstAt = (uint32)std::strtoul(JsonKv(qual, "first", std::to_string(_interval)).c_str(), nullptr, 10);
     _lead = (uint32)std::strtoul(JsonKv(qual, "lead", "4000").c_str(), nullptr, 10);
     _tail = (uint32)std::strtoul(JsonKv(qual, "tail", "6000").c_str(), nullptr, 10);
+    std::string hpb = JsonKv(qual, "hpbelow");
+    if (!hpb.empty())
+    {
+        _hpBelow = (float)std::atof(hpb.c_str());
+        _checkHpBelow = true;
+    }
+    else
+    {
+        _hpBelow = 100.0f;
+        _checkHpBelow = false;
+    }
+
+    // Shared clock key per (boss, spell or interval)
+    _clockKey = _bossLower + ":" + (_spell.empty() ? std::to_string(_interval) : ToLowerStr(_spell));
 }
 
-// Rising-edge source for re-anchoring the clock: the boss mid-cast of the
-// anchor spell, or its resulting aura already on this bot. The bot-aura path is
-// the reliable signal for an instant/short cast like Web Spray's stun (which a
-// pure GetCurrentSpell check can miss), and mirrors the original C++ helper
-// that anchored on HasAura(SPELL_WEB_SPRAY, bot).
 bool JsonPreCastWindowTrigger::AnchorObserved(Unit* boss)
 {
     if (_spell.empty())
@@ -559,15 +603,10 @@ bool JsonPreCastWindowTrigger::AnchorObserved(Unit* boss)
     {
         if (bot->HasAura(_spellId))
             return true;
-        for (CurrentSpellTypes slot : {CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL})
-            if (Spell* s = boss->GetCurrentSpell(slot))
-                if (SpellInfo const* info = s->GetSpellInfo())
-                    if (info->Id == _spellId)
-                        return true;
-        return false;
+        return UnitCastingToken(boss, _spell);
     }
 
-    return botAI->HasAura(_spell, bot) || BossCastingNamed(boss, _spell);
+    return botAI->HasAura(_spell, bot) || botAI->HasAura(_spell, boss) || UnitCastingToken(boss, _spell);
 }
 
 bool JsonPreCastWindowTrigger::IsActive()
@@ -577,56 +616,356 @@ bool JsonPreCastWindowTrigger::IsActive()
 
     Unit* boss = AI_VALUE2(Unit*, "find target", _boss);
     if (!boss)
-    {
-        // Reset between attempts so a fresh pull re-predicts from combat start.
-        _combatStartMs = 0;
-        _nextCastMs = 0;
-        _castSeen = false;
         return false;
-    }
 
-    // Advance the predicted clock whenever the boss is up — independent of the
-    // role/aura gates below, so the prediction stays accurate for every bot and
-    // is already correct by the time the phase (e.g. frenzy) opens.
-    uint32 now = getMSTime();
-    if (_combatStartMs == 0)
-    {
-        _combatStartMs = now;
-        _nextCastMs = now + _firstAt;
-    }
+    RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
+    coord.ObserveBoss(boss, _bossLower, RaidJsonMode::instance().PullEpoch());
+
+    // Update the shared clock from every bot that observes the boss so all 25
+    // bots stay tightly synchronized even before role/aura/hp gates open.
     bool observed = AnchorObserved(boss);
-    if (observed && !_castSeen)
-        _nextCastMs = now + _interval;  // snap to the real cast, killing drift
-    _castSeen = observed;
+    bool inWindow = coord.IsInPreCastWindow(_clockKey, _firstAt, _interval, _lead, _tail, observed);
+    if (!inWindow)
+        return false;
 
     if (!RoleMatches(botAI, bot, _role))
         return false;
-
+    if (!ClassMatches(bot, _klass))
+        return false;
+    if (_checkHpBelow && boss->GetHealthPct() > _hpBelow)
+        return false;
     if (!_aura.empty() && !botAI->HasAura(_aura, boss))
         return false;
 
-    if (_nextCastMs == 0)
-        return false;
-
-    // Open `lead` before the prediction, hold `tail` past it (covers a cast
-    // delayed by an in-progress boss ability); the re-anchor closes it cleanly.
-    return now + _lead >= _nextCastMs && now <= _nextCastMs + _tail;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
-// json scoped (internal per-file boss-scope wrapper — Part A)
+// boss_hp
+// ---------------------------------------------------------------------------
+void JsonBossHpTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _boss = JsonKv(qual, "boss");
+    _bossLower = ToLowerStr(_boss);
+    _below = (float)std::atof(JsonKv(qual, "below", "100").c_str());
+    _above = (float)std::atof(JsonKv(qual, "above", "0").c_str());
+    _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
+    _nearestDetect = (JsonKv(qual, "detect") == "nearest");
+}
+
+bool JsonBossHpTrigger::IsActive()
+{
+    if (_boss.empty())
+        return false;
+    if (!RoleMatches(botAI, bot, _role))
+        return false;
+    if (!ClassMatches(bot, _klass))
+        return false;
+
+    Unit* boss = FindBossUnit(botAI, context, _boss, _nearestDetect);
+    if (!boss)
+        return false;
+
+    RaidCoordinatorMgr::instance().GetFor(bot).ObserveBoss(boss, _bossLower, RaidJsonMode::instance().PullEpoch());
+
+    float hp = boss->GetHealthPct();
+    return hp <= _below && hp >= _above;
+}
+
+// ---------------------------------------------------------------------------
+// unit_aura
+// ---------------------------------------------------------------------------
+void JsonUnitAuraTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _unitSpec = JsonKv(qual, "unit", "boss");
+    _boss = JsonKv(qual, "boss");
+    _bossLower = ToLowerStr(_boss);
+    _aura = JsonKv(qual, "aura");
+    _auraIsId = IsAllDigits(_aura);
+    _auraId = _auraIsId ? (uint32)std::strtoul(_aura.c_str(), nullptr, 10) : 0;
+    _present = (JsonKv(qual, "present", "1") != "0");
+    _minStacks = (uint32)std::strtoul(JsonKv(qual, "stacks", "1").c_str(), nullptr, 10);
+    if (_minStacks == 0)
+        _minStacks = 1;
+    _includeCast = (JsonKv(qual, "cast", "1") != "0");
+    _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
+    _nearestDetect = (JsonKv(qual, "detect") == "nearest");
+}
+
+bool JsonUnitAuraTrigger::UnitMatchesAura(Unit* u) const
+{
+    if (!u || !u->IsAlive())
+        return false;
+
+    if (_auraIsId)
+    {
+        if (Aura* a = u->GetAura(_auraId))
+            if (a->GetStackAmount() >= _minStacks)
+                return true;
+    }
+    else
+    {
+        if (botAI->GetAura(_aura, u, false, false, (int)_minStacks))
+            return true;
+    }
+
+    if (_includeCast && _minStacks <= 1 && !u->ToPlayer() && UnitCastingToken(u, _aura))
+        return true;
+
+    return false;
+}
+
+bool JsonUnitAuraTrigger::IsActive()
+{
+    if (_aura.empty())
+        return false;
+    if (!RoleMatches(botAI, bot, _role))
+        return false;
+    if (!ClassMatches(bot, _klass))
+        return false;
+
+    if (_unitSpec == "any_raid")
+    {
+        bool found = false;
+        GuidVector members = AI_VALUE(GuidVector, "group members");
+        for (ObjectGuid const& g : members)
+        {
+            if (Unit* m = botAI->GetUnit(g))
+            {
+                if (UnitMatchesAura(m))
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        return _present ? found : !found;
+    }
+
+    Unit* u = nullptr;
+    if (_unitSpec == "self")
+        u = bot;
+    else if (_unitSpec == "maintank")
+        u = AI_VALUE(Unit*, "main tank");
+    else if (_unitSpec == "target")
+        u = AI_VALUE(Unit*, "current target");
+    else if (_unitSpec == "boss")
+    {
+        u = FindBossUnit(botAI, context, _boss, _nearestDetect);
+        if (u)
+            RaidCoordinatorMgr::instance().GetFor(bot).ObserveBoss(u, _bossLower, RaidJsonMode::instance().PullEpoch());
+    }
+    else
+    {
+        u = FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), _unitSpec);
+        if (!u)
+            u = AI_VALUE2(Unit*, "find target", _unitSpec);
+    }
+
+    if (!u)
+        return false;
+
+    bool has = UnitMatchesAura(u);
+    return _present ? has : !has;
+}
+
+// ---------------------------------------------------------------------------
+// boss_cast (current cast OR recently observed via RaidCoordinator)
+// ---------------------------------------------------------------------------
+void JsonBossCastTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _boss = JsonKv(qual, "boss");
+    _bossLower = ToLowerStr(_boss);
+    _spellTokens = JsonSplit(JsonKv(qual, "spell"), ',');
+    _spellTokensLower.clear();
+    for (std::string const& s : _spellTokens)
+        _spellTokensLower.push_back(ToLowerStr(s));
+    _windowMs = (uint32)std::strtoul(JsonKv(qual, "window", "0").c_str(), nullptr, 10);
+    _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
+    _nearestDetect = (JsonKv(qual, "detect") == "nearest");
+}
+
+bool JsonBossCastTrigger::IsActive()
+{
+    if (_boss.empty() || _spellTokens.empty())
+        return false;
+
+    Unit* boss = FindBossUnit(botAI, context, _boss, _nearestDetect);
+    if (!boss)
+        return false;
+
+    RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
+    coord.ObserveBoss(boss, _bossLower, RaidJsonMode::instance().PullEpoch());
+
+    if (!RoleMatches(botAI, bot, _role))
+        return false;
+    if (!ClassMatches(bot, _klass))
+        return false;
+
+    for (size_t i = 0; i < _spellTokens.size(); ++i)
+    {
+        if (UnitCastingToken(boss, _spellTokens[i]))
+            return true;
+        if (_windowMs > 0 && coord.WasSpellCastRecently(_spellTokensLower[i], _windowMs))
+            return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// tank_low_hp
+// ---------------------------------------------------------------------------
+void JsonTankLowHpTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _hpPct = (float)std::atof(JsonKv(qual, "hp", "60").c_str());
+    _anyTank = (JsonKv(qual, "which", "maintank") == "any_tank");
+    _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
+}
+
+bool JsonTankLowHpTrigger::IsActive()
+{
+    if (!RoleMatches(botAI, bot, _role))
+        return false;
+    if (!ClassMatches(bot, _klass))
+        return false;
+
+    if (!_anyTank)
+    {
+        Unit* mt = AI_VALUE(Unit*, "main tank");
+        return mt && mt->IsAlive() && mt->GetHealthPct() <= _hpPct;
+    }
+
+    GuidVector members = AI_VALUE(GuidVector, "group members");
+    for (ObjectGuid const& g : members)
+    {
+        Unit* u = botAI->GetUnit(g);
+        Player* p = u ? u->ToPlayer() : nullptr;
+        if (!p || !p->IsAlive())
+            continue;
+        if (botAI->IsTank(p) && p->GetHealthPct() <= _hpPct)
+            return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// raid_low_hp
+// ---------------------------------------------------------------------------
+void JsonRaidLowHpTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _hpPct = (float)std::atof(JsonKv(qual, "hp", "70").c_str());
+    _count = (uint32)std::strtoul(JsonKv(qual, "count", "4").c_str(), nullptr, 10);
+    if (_count == 0)
+        _count = 1;
+    _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
+}
+
+bool JsonRaidLowHpTrigger::IsActive()
+{
+    if (!RoleMatches(botAI, bot, _role))
+        return false;
+    if (!ClassMatches(bot, _klass))
+        return false;
+
+    GuidVector members = AI_VALUE(GuidVector, "group members");
+    uint32 low = 0;
+    for (ObjectGuid const& g : members)
+    {
+        Unit* u = botAI->GetUnit(g);
+        if (u && u->IsAlive() && u->GetHealthPct() <= _hpPct)
+        {
+            if (++low >= _count)
+                return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// add_alive
+// ---------------------------------------------------------------------------
+void JsonAddAliveTrigger::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _addTokens = JsonSplit(JsonKv(qual, "add"), ',');
+    _boss = JsonKv(qual, "boss");
+    _role = JsonKv(qual, "role");
+    _klass = JsonKv(qual, "class");
+    _present = (JsonKv(qual, "present", "1") != "0");
+    _minCount = (uint32)std::strtoul(JsonKv(qual, "count", "1").c_str(), nullptr, 10);
+    if (_minCount == 0)
+        _minCount = 1;
+    _maxDistToBoss = (float)std::atof(JsonKv(qual, "maxdist", "0").c_str());
+    _threatDetect = (JsonKv(qual, "detect", "nearest") == "threat");
+}
+
+bool JsonAddAliveTrigger::IsActive()
+{
+    if (_addTokens.empty())
+        return false;
+    if (!RoleMatches(botAI, bot, _role))
+        return false;
+    if (!ClassMatches(bot, _klass))
+        return false;
+
+    GuidVector candidates = _threatDetect ? AI_VALUE(GuidVector, "attackers")
+                                          : AI_VALUE(GuidVector, "nearest npcs");
+
+    Unit* bossUnit = nullptr;
+    if (_maxDistToBoss > 0.0f && !_boss.empty())
+    {
+        bossUnit = FindBossUnit(botAI, context, _boss, !_threatDetect);
+        if (!bossUnit)
+            bossUnit = FindBossUnit(botAI, context, _boss, _threatDetect);
+        if (!bossUnit)
+            return false;
+    }
+
+    uint32 count = 0;
+    for (ObjectGuid const& g : candidates)
+    {
+        Unit* u = botAI->GetUnit(g);
+        if (!u || !u->IsAlive())
+            continue;
+        bool match = false;
+        for (std::string const& tok : _addTokens)
+            if (MatchesNameOrEntry(botAI, u, tok))
+            {
+                match = true;
+                break;
+            }
+        if (!match)
+            continue;
+        if (bossUnit && bossUnit->GetExactDist2d(u) > _maxDistToBoss)
+            continue;
+        ++count;
+    }
+
+    bool aliveEnough = (count >= _minCount);
+    return _present ? aliveEnough : !aliveEnough;
+}
+
+// ---------------------------------------------------------------------------
+// json scoped (internal per-file boss-scope wrapper)
 // ---------------------------------------------------------------------------
 void JsonScopedTrigger::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
-    // "<boss>\x1f<inner trigger name>". The \x1f (unit separator) is used because
-    // the inner name itself contains '|' '=' '::' (a normal qualifier), so none of
-    // those can split boss from inner.
     std::string::size_type sep = qual.find('\x1f');
     if (sep == std::string::npos)
     {
         _boss.clear();
-        _innerName = qual;  // no scope encoded -> behave as a transparent pass-through
+        _innerName = qual;
     }
     else
     {
@@ -635,9 +974,6 @@ void JsonScopedTrigger::Qualify(std::string const qual)
     }
 }
 
-// Resolve (and cache) the inner trigger from the shared per-bot context, exactly
-// as the engine would have created it unwrapped -- so a stateful inner (e.g.
-// pre_cast_window's per-bot clock) keeps its single cached instance.
 Trigger* JsonScopedTrigger::Inner()
 {
     if (!_resolved)

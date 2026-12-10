@@ -1,12 +1,24 @@
 #include "JsonStrategyActions.h"
 
+#include "CellImpl.h"
+#include "CharmInfo.h"
+#include "Config.h"            // sConfigMgr -- RaidJson.Debug gate for the climb log
+#include "Creature.h"
+#include "DynamicObject.h"
+#include "GameObject.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
 #include "JsonStrategyLoader.h"  // RaidJsonMode (pull-epoch -- fresh-pull latch reset)
 #include "JsonStrategyShapeUtil.h"
-#include "Config.h"            // sConfigMgr -- RaidJson.Debug gate for the climb log
+#include "MotionMaster.h"
 #include "Playerbots.h"
+#include "RaidCoordinator.h"
+#include "SpellHistory.h"
+#include "SpellMgr.h"
 #include "Timer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -52,34 +64,46 @@ void JsonOrbitPointAction::Qualify(std::string const qual)
 
 uint32 JsonOrbitPointAction::GetCurrWaypoint()
 {
-    uint32 step = clockwise ? 1u : (intervals - 1u);
+    // Continuous (default): look 2 segments ahead on dense rings (>=12 segments)
+    // so the kiting tank always sprints along a clean forward tangent without
+    // decelerating at close waypoints.
+    uint32 lookAhead = (_stepIntervalMs == 0 && intervals >= 12) ? 2u : 1u;
+    uint32 step = clockwise ? lookAhead : (intervals - lookAhead);
 
-    // Continuous (default): advance off the bot's current nearest waypoint every
-    // call, so the bot perpetually walks the ring.
     if (_stepIntervalMs == 0)
         return (FindNearestWaypoint() + step) % intervals;
 
-    // Stepped: hold the current target waypoint and only advance one slot every
-    // `interval` ms — the tank parks and attacks between drags (cadence-paced
-    // kite). Per-bot state on the instance. Re-anchor to the nearest waypoint
-    // after a long dormant gap (a fresh pull after the rule sat idle) so we don't
-    // drag the tank across the room to a slot left over from the last fight; the
-    // gap floor stays above the step interval so it never false-fires mid-fight.
+    // Stepped: advance 1 slot per interval.
+    uint32 stepOne = clockwise ? 1u : (intervals - 1u);
     uint32 now = getMSTime();
     uint32 reanchorGap = std::max<uint32>(30000u, _stepIntervalMs * 2u);
     if (!_haveCurWp || (now - _lastStepMs > reanchorGap))
     {
-        _curWp = (FindNearestWaypoint() + step) % intervals;
+        _curWp = (FindNearestWaypoint() + stepOne) % intervals;
         _lastStepMs = now;
         _haveCurWp = true;
         return _curWp;
     }
     if (now - _lastStepMs >= _stepIntervalMs)
     {
-        _curWp = (_curWp + step) % intervals;
+        _curWp = (_curWp + stepOne) % intervals;
         _lastStepMs = now;
     }
     return _curWp;
+}
+
+bool JsonOrbitPointAction::Execute(Event event)
+{
+    if (!_valid)
+        return false;
+
+    bool issued = RotateAroundTheCenterPointAction::Execute(event);
+    // In continuous kite mode, hold the tick even when MoveTo deduplicates an
+    // already-active spline so lower-priority actions (reach melee / tank face)
+    // never pull the kiter back into the boss.
+    if (_stepIntervalMs == 0)
+        return true;
+    return issued;
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +289,8 @@ void JsonAttackAction::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
     _targetsCsv = JsonKv(qual, "targets");
+    _targetTokens = JsonSplit(_targetsCsv, ',');
+    _excludeTokens = JsonSplit(JsonKv(qual, "exclude"), ',');
     _boss = JsonKv(qual, "boss");
     _nearestDetect = JsonKv(qual, "detect") == "nearest";
     _nearestSelect = JsonKv(qual, "select") == "nearest";
@@ -276,12 +302,20 @@ void JsonAttackAction::Qualify(std::string const qual)
 bool JsonAttackAction::Execute(Event /*event*/)
 {
     Unit* target = nullptr;
+    Unit* current = context->GetValue<Unit*>("current target")->Get();
 
-    if (!_targetsCsv.empty())
+    auto isExcluded = [this](Unit* u) -> bool
     {
-        std::vector<std::string> tokens = JsonSplit(_targetsCsv, ',');
-        Unit* current = context->GetValue<Unit*>("current target")->Get();
+        if (!u || _excludeTokens.empty())
+            return false;
+        for (std::string const& ex : _excludeTokens)
+            if (MatchesNameOrEntry(botAI, u, ex))
+                return true;
+        return false;
+    };
 
+    if (!_targetTokens.empty())
+    {
         // Detection source: the threat list, or a nearby-NPC scan that also sees
         // OFF-THREAT objects (cocoons, freshly-spawned adds no one has aggro on).
         GuidVector candidates = _nearestDetect ? AI_VALUE(GuidVector, "nearest npcs")
@@ -293,11 +327,11 @@ bool JsonAttackAction::Execute(Event /*event*/)
         for (ObjectGuid const& guid : candidates)
         {
             Unit* unit = botAI->GetUnit(guid);
-            if (!unit || !unit->IsAlive())
+            if (!unit || !unit->IsAlive() || isExcluded(unit))
                 continue;
 
             bool match = false;
-            for (std::string const& token : tokens)
+            for (std::string const& token : _targetTokens)
                 if (MatchesNameOrEntry(botAI, unit, token))
                 {
                     match = true;
@@ -327,27 +361,22 @@ bool JsonAttackAction::Execute(Event /*event*/)
             }
         }
 
-        // Stick to the match we're already on instead of chasing whichever is
-        // momentarily best. With two near-equal candidates (e.g. Anub's pair of
-        // Crypt Guards) the global "best" flips tick-to-tick and every flip
-        // cancels a caster's in-flight nuke — so casters thrash without finishing.
-        // Only fall back to the freshly-picked best when our current target is no
-        // longer a live match (dead/gone), i.e. when we need the next target.
-        // sticky=0 disables the stick and re-picks `best` every tick — for a tank
-        // that must swap to whatever add is now nearest after Magnetic Pull yanks
-        // it to the other platform (else it runs back to its original add).
         target = (currentMatches && _sticky) ? current : best;
     }
 
     // None of the priority targets up — fall back to the boss so DPS don't idle.
     if (!target && !_boss.empty())
-        target = AI_VALUE2(Unit*, "find target", _boss);
+    {
+        Unit* bossU = AI_VALUE2(Unit*, "find target", _boss);
+        if (bossU && !isExcluded(bossU))
+            target = bossU;
+    }
 
     if (!target)
         return false;
 
     // Already on it — yield so lower-priority actions (rotation) run.
-    if (context->GetValue<Unit*>("current target")->Get() == target)
+    if (current == target)
         return false;
 
     return Attack(target);
@@ -921,4 +950,781 @@ bool JsonTimedSafeZoneAction::Execute(Event /*event*/)
     MoveTo(bot->GetMapId(), x, y, _z, false, false, false, false,
            MovementPriority::MOVEMENT_COMBAT);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers shared by Phase 3 actions
+// ---------------------------------------------------------------------------
+static std::string ActToLower(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return s;
+}
+
+static bool ActIsDigits(std::string const& s)
+{
+    return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+}
+
+static bool ActIEquals(std::string const& a, std::string const& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    return true;
+}
+
+static Unit* ActFindBoss(PlayerbotAI* botAI, AiObjectContext* context, std::string const& bossName)
+{
+    if (bossName.empty())
+        return AI_VALUE(Unit*, "boss target");
+    if (Unit* u = AI_VALUE2(Unit*, "find target", bossName))
+        return u;
+    GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
+    for (ObjectGuid const& g : npcs)
+    {
+        Unit* u = botAI->GetUnit(g);
+        if (u && u->IsAlive() && MatchesNameOrEntry(botAI, u, bossName))
+            return u;
+    }
+    return nullptr;
+}
+
+static Unit* ActFindLowestGroupMember(PlayerbotAI* botAI, AiObjectContext* context, bool tanksOnly,
+                                      std::string const& aura = "", bool auraPresent = true)
+{
+    GuidVector members = AI_VALUE(GuidVector, "group members");
+    Unit* best = nullptr;
+    float bestHp = 101.0f;
+    for (ObjectGuid const& g : members)
+    {
+        Unit* u = botAI->GetUnit(g);
+        if (!u || !u->IsAlive())
+            continue;
+        if (tanksOnly)
+        {
+            Player* p = u->ToPlayer();
+            if (!p || !botAI->IsTank(p))
+                continue;
+        }
+        if (!aura.empty())
+        {
+            bool has = botAI->HasAura(aura, u);
+            if (has != auraPresent)
+                continue;
+        }
+        float hp = u->GetHealthPct();
+        if (hp < bestHp)
+        {
+            bestHp = hp;
+            best = u;
+        }
+    }
+    return best;
+}
+
+// ---------------------------------------------------------------------------
+// avoid_aoe_ground (proactive DynamicObject ground-AoE dodge)
+// ---------------------------------------------------------------------------
+void JsonAvoidAoeGroundAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _spellTokens = JsonSplit(JsonKv(qual, "spells"), ',');
+    _minRadius = (float)std::atof(JsonKv(qual, "radius", "8.0").c_str());
+    if (_minRadius < 2.0f)
+        _minRadius = 2.0f;
+    _minInterval = (uint32)std::strtoul(JsonKv(qual, "interval", "700").c_str(), nullptr, 10);
+}
+
+bool JsonAvoidAoeGroundAction::Execute(Event /*event*/)
+{
+    std::list<WorldObject*> objs;
+    float const searchRadius = 35.0f;
+    Acore::AllWorldObjectsInRange check(bot, searchRadius);
+    Acore::WorldObjectListSearcher<Acore::AllWorldObjectsInRange> searcher(
+        bot, objs, check, GRID_MAP_TYPE_MASK_DYNAMICOBJECT);
+    Cell::VisitObjects(bot, searcher, searchRadius);
+
+    DynamicObject* threatObj = nullptr;
+    float threatEscapeRadius = 0.0f;
+    float nearestDist = std::numeric_limits<float>::max();
+
+    for (WorldObject* obj : objs)
+    {
+        if (obj->GetTypeId() != TYPEID_DYNAMICOBJECT)
+            continue;
+        DynamicObject* dynObj = static_cast<DynamicObject*>(obj);
+
+        // Skip friendly AoEs (player Consecration, Blizzard, D&D, etc.)
+        Unit* caster = dynObj->GetCaster();
+        if (caster)
+        {
+            if (caster->ToPlayer() && !bot->IsHostileTo(caster))
+                continue;
+            if (!bot->IsHostileTo(caster))
+                continue;
+        }
+
+        uint32 sid = dynObj->GetSpellId();
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(sid);
+
+        if (!_spellTokens.empty())
+        {
+            bool match = false;
+            for (std::string const& tok : _spellTokens)
+            {
+                if (ActIsDigits(tok))
+                {
+                    if (sid == (uint32)std::strtoul(tok.c_str(), nullptr, 10))
+                    {
+                        match = true;
+                        break;
+                    }
+                }
+                else if (info && ActIEquals(std::string(info->SpellName[0]), tok))
+                {
+                    match = true;
+                    break;
+                }
+            }
+            if (!match)
+                continue;
+        }
+
+        float dangerRadius = std::max(dynObj->GetRadius() + 2.5f, _minRadius);
+        float dist = bot->GetExactDist2d(dynObj);
+        if (dist <= dangerRadius && dist < nearestDist)
+        {
+            nearestDist = dist;
+            threatObj = dynObj;
+            threatEscapeRadius = dangerRadius + 2.0f;
+        }
+    }
+
+    if (!threatObj)
+        return false;
+
+    // Cancel non-instant casts so casters immediately step out of Rain of Fire / Void Zones
+    if (bot->HasUnitState(UNIT_STATE_CASTING))
+        bot->CastStop();
+
+    return FleePosition(threatObj->GetPosition(), threatEscapeRadius, _minInterval);
+}
+
+// ---------------------------------------------------------------------------
+// coordinated_cd (RaidCoordinator staggered CD rotation)
+// ---------------------------------------------------------------------------
+void JsonCoordinatedCdAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _channel = JsonKv(qual, "channel", "raid_cd");
+    _spells = JsonSplit(JsonKv(qual, "spells"), ',');
+    _targetMode = JsonKv(qual, "target", "self");
+    _durationMs = (uint32)std::strtoul(JsonKv(qual, "dur", "10000").c_str(), nullptr, 10);
+    _gapMs = (uint32)std::strtoul(JsonKv(qual, "gap", "8000").c_str(), nullptr, 10);
+    _callout = JsonKv(qual, "callout");
+}
+
+bool JsonCoordinatedCdAction::Execute(Event /*event*/)
+{
+    if (_spells.empty())
+        return false;
+
+    RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
+    if (!coord.IsCooldownChannelAvailable(_channel, bot->GetGUID(), _gapMs))
+        return false;
+
+    Unit* targetUnit = bot;
+    if (_targetMode == "maintank")
+        targetUnit = AI_VALUE(Unit*, "main tank");
+    else if (_targetMode == "lowest_tank")
+        targetUnit = ActFindLowestGroupMember(botAI, context, true);
+    else if (_targetMode == "lowest_raid")
+        targetUnit = ActFindLowestGroupMember(botAI, context, false);
+
+    if (!targetUnit || !targetUnit->IsAlive())
+        return false;
+
+    if (targetUnit != bot && bot->GetExactDist2d(targetUnit) > 40.0f)
+        return false;
+
+    for (std::string const& spell : _spells)
+    {
+        if (!botAI->CanCastSpell(spell, targetUnit))
+            continue;
+
+        if (!coord.TryClaimCooldown(_channel, bot->GetGUID(), _durationMs, _gapMs, bot->GetName(), spell, false))
+            return false;
+
+        if (botAI->CastSpell(spell, targetUnit))
+        {
+            coord.RecordCooldownSuccess(_channel, bot->GetName(), spell);
+            if (!_callout.empty())
+                coord.AnnounceCallout(bot, "cd:" + _channel, _callout);
+            return true;
+        }
+
+        // Cast failed unexpectedly -> release slot so another bot can step in immediately
+        coord.ReleaseCooldown(_channel, bot->GetGUID());
+    }
+
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// cast_on_unit (targeted spell / dispel / external / interrupt with optional slot)
+// ---------------------------------------------------------------------------
+void JsonCastOnUnitAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _spells = JsonSplit(JsonKv(qual, "spells"), ',');
+    _targetSpec = JsonKv(qual, "target", "boss");
+    _boss = JsonKv(qual, "boss");
+    _aura = JsonKv(qual, "aura");
+    _auraPresent = (JsonKv(qual, "has", "1") != "0");
+    _nearestDetect = (JsonKv(qual, "detect", "nearest") != "threat");
+    _maxRange = (float)std::atof(JsonKv(qual, "range", "35.0").c_str());
+    _claimSlot = JsonKv(qual, "slot");
+    _claimTtlMs = (uint32)std::strtoul(JsonKv(qual, "ttl", "3000").c_str(), nullptr, 10);
+    _moveToRange = (JsonKv(qual, "move", "1") != "0");
+}
+
+Unit* JsonCastOnUnitAction::ResolveTarget()
+{
+    if (_targetSpec == "self")
+        return bot;
+    if (_targetSpec == "maintank")
+        return AI_VALUE(Unit*, "main tank");
+    if (_targetSpec == "offtank")
+    {
+        GuidVector members = AI_VALUE(GuidVector, "group members");
+        for (ObjectGuid const& g : members)
+        {
+            Unit* u = botAI->GetUnit(g);
+            Player* p = u ? u->ToPlayer() : nullptr;
+            if (p && p->IsAlive() && botAI->IsAssistTank(p))
+                return p;
+        }
+        return nullptr;
+    }
+    if (_targetSpec == "lowest_tank")
+        return ActFindLowestGroupMember(botAI, context, true, _aura, _auraPresent);
+    if (_targetSpec == "lowest_raid" || _targetSpec == "debuffed")
+        return ActFindLowestGroupMember(botAI, context, false, _aura, _auraPresent);
+    if (_targetSpec == "boss")
+        return ActFindBoss(botAI, context, _boss);
+    if (_targetSpec == "casting")
+    {
+        GuidVector cands = _nearestDetect ? AI_VALUE(GuidVector, "nearest npcs") : AI_VALUE(GuidVector, "attackers");
+        for (ObjectGuid const& g : cands)
+        {
+            Unit* u = botAI->GetUnit(g);
+            if (!u || !u->IsAlive() || !bot->IsHostileTo(u))
+                continue;
+            if (u->GetCurrentSpell(CURRENT_GENERIC_SPELL) || u->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
+                return u;
+        }
+        return nullptr;
+    }
+
+    // Named creature or entry id
+    GuidVector cands = _nearestDetect ? AI_VALUE(GuidVector, "nearest npcs") : AI_VALUE(GuidVector, "attackers");
+    Unit* best = nullptr;
+    float bestDist = std::numeric_limits<float>::max();
+    for (ObjectGuid const& g : cands)
+    {
+        Unit* u = botAI->GetUnit(g);
+        if (!u || !u->IsAlive() || !MatchesNameOrEntry(botAI, u, _targetSpec))
+            continue;
+        if (!_aura.empty() && (botAI->HasAura(_aura, u) != _auraPresent))
+            continue;
+        float d = bot->GetExactDist2d(u);
+        if (d < bestDist)
+        {
+            bestDist = d;
+            best = u;
+        }
+    }
+    return best;
+}
+
+bool JsonCastOnUnitAction::Execute(Event /*event*/)
+{
+    if (_spells.empty())
+        return false;
+
+    Unit* target = ResolveTarget();
+    if (!target || !target->IsAlive())
+        return false;
+
+    // Verify we actually know at least one listed spell before claiming a slot or moving
+    std::string chosenSpell;
+    for (std::string const& sp : _spells)
+    {
+        if (botAI->HasSpell(sp))
+        {
+            chosenSpell = sp;
+            break;
+        }
+    }
+    if (chosenSpell.empty())
+        return false;
+
+    if (!_claimSlot.empty())
+    {
+        RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
+        if (!coord.TryClaimSlot(_claimSlot, bot->GetGUID(), _claimTtlMs, 1, bot->GetName(), chosenSpell))
+            return false;
+    }
+
+    if (_moveToRange && _maxRange > 0.0f && bot->GetExactDist2d(target) > _maxRange)
+        return MoveNear(target, std::max(5.0f, _maxRange - 3.0f), MovementPriority::MOVEMENT_COMBAT);
+
+    for (std::string const& sp : _spells)
+    {
+        if (botAI->CastSpell(sp, target))
+            return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// charm_and_cast (Mind Control an add, walk into range, cast its pet spell)
+// ---------------------------------------------------------------------------
+void JsonCharmAndCastAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _add = JsonKv(qual, "add");
+    _addLower = ActToLower(_add);
+    _charmSpell = JsonKv(qual, "charm", "mind control");
+    _petSpell = JsonKv(qual, "petspell");
+    _petSpellIsId = ActIsDigits(_petSpell);
+    _petSpellId = _petSpellIsId ? (uint32)std::strtoul(_petSpell.c_str(), nullptr, 10) : 0;
+    _targetSpec = JsonKv(qual, "target", "boss");
+    _boss = JsonKv(qual, "boss");
+    _castRange = (float)std::atof(JsonKv(qual, "range", "10.0").c_str());
+    _claimTtlMs = (uint32)std::strtoul(JsonKv(qual, "ttl", "15000").c_str(), nullptr, 10);
+}
+
+uint32 JsonCharmAndCastAction::ResolvePetSpellId(Unit* charm, Unit* target) const
+{
+    Unit const* diffRef = target ? target : charm;
+    if (_petSpellIsId && _petSpellId != 0)
+    {
+        uint32 diffId = sSpellMgr->GetSpellIdForDifficulty(_petSpellId, diffRef);
+        return diffId ? diffId : _petSpellId;
+    }
+
+    // Search creature's spell bar by case-insensitive name
+    if (Creature* cr = charm->ToCreature())
+    {
+        for (uint32 i = 0; i < MAX_CREATURE_SPELLS; ++i)
+        {
+            uint32 sid = cr->m_spells[i];
+            if (!sid)
+                continue;
+            if (SpellInfo const* info = sSpellMgr->GetSpellInfo(sid))
+            {
+                if (ActIEquals(std::string(info->SpellName[0]), _petSpell))
+                {
+                    uint32 diffId = sSpellMgr->GetSpellIdForDifficulty(sid, diffRef);
+                    return diffId ? diffId : sid;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+bool JsonCharmAndCastAction::Execute(Event /*event*/)
+{
+    if (_add.empty() || _petSpell.empty())
+        return false;
+
+    RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
+    std::string const slotKey = "charm:" + _addLower;
+
+    // Step 1: If we ALREADY have a charmed creature, control it and cast the pet spell!
+    if (Unit* charm = bot->GetCharm())
+    {
+        if (!charm->IsAlive())
+        {
+            coord.ReleaseSlot(slotKey, bot->GetGUID());
+            return false;
+        }
+
+        // Refresh our claim while actively holding the charm
+        coord.TryClaimSlot(slotKey, bot->GetGUID(), _claimTtlMs, 1, bot->GetName(), "holding_charm");
+
+        Unit* castTarget = nullptr;
+        if (_targetSpec == "self")
+            castTarget = charm;
+        else if (_targetSpec == "boss")
+            castTarget = ActFindBoss(botAI, context, _boss);
+        else
+            castTarget = ActFindBoss(botAI, context, _targetSpec);
+
+        if (!castTarget || !castTarget->IsAlive())
+            return true; // hold channel briefly
+
+        uint32 spellId = ResolvePetSpellId(charm, castTarget);
+        if (!spellId)
+            return true;
+
+        // Walk the charmed add within range of the boss/target before casting
+        float dist = charm->GetExactDist2d(castTarget);
+        if (castTarget != charm && dist > _castRange)
+        {
+            charm->GetMotionMaster()->MovePoint(0, castTarget->GetPositionX(), castTarget->GetPositionY(),
+                                                castTarget->GetPositionZ());
+            return true; // keep channeling Mind Control; do NOT yield to DPS spells!
+        }
+
+        // In range! Cast the pet ability (self-centered AoE like Widow's Embrace or targeted spell)
+        if (!charm->GetSpellHistory()->HasCooldown(spellId))
+        {
+            SpellCastResult res = charm->CastSpell(castTarget, spellId, false);
+            if (res != SPELL_CAST_OK)
+                res = charm->CastSpell(charm, spellId, false);
+            if (res != SPELL_CAST_OK)
+                res = charm->CastSpell(castTarget, spellId, true);
+
+            if (res == SPELL_CAST_OK)
+            {
+                // Lock out starting a NEW charm on this add type for _claimTtlMs
+                // (even by this same bot!) so one pre_cast_window never chain-sacrifices
+                // multiple adds (e.g. all 4 Faerlina Worshippers in one window).
+                coord.TryClaimCooldown("charm_cd:" + _addLower, bot->GetGUID(), _claimTtlMs, _claimTtlMs,
+                                       bot->GetName(), std::to_string(spellId), true);
+                coord.ReleaseSlot(slotKey, bot->GetGUID());
+                coord.AnnounceCallout(bot, "charm:" + _addLower, "Widow's Embrace / charm ability fired!", 10000);
+            }
+        }
+        return true;
+    }
+
+    // Step 2: Not charming yet — respect post-cast charm cooldown so we never
+    // chain-sacrifice multiple adds in a single window.
+    if (!coord.IsCooldownChannelAvailable("charm_cd:" + _addLower, ObjectGuid::Empty, _claimTtlMs))
+        return false;
+
+    // Make sure we actually know Mind Control BEFORE claiming a slot!
+    if (!botAI->HasSpell(_charmSpell))
+        return false;
+
+    // Locate an alive, uncharmed target add (check both attackers and nearest npcs)
+    Unit* addUnit = nullptr;
+    float bestDist = std::numeric_limits<float>::max();
+    auto scanList = [&](GuidVector const& list)
+    {
+        for (ObjectGuid const& g : list)
+        {
+            Unit* u = botAI->GetUnit(g);
+            if (!u || !u->IsAlive() || u->IsCharmed())
+                continue;
+            if (!MatchesNameOrEntry(botAI, u, _add))
+                continue;
+            float d = bot->GetExactDist2d(u);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                addUnit = u;
+            }
+        }
+    };
+    scanList(AI_VALUE(GuidVector, "attackers"));
+    if (!addUnit)
+        scanList(AI_VALUE(GuidVector, "nearest npcs"));
+
+    if (!addUnit)
+        return false;
+
+    // Mutual exclusion via RaidCoordinator: only ONE priest claims the charm slot!
+    if (!coord.TryClaimSlot(slotKey, bot->GetGUID(), _claimTtlMs, 1, bot->GetName(), _charmSpell))
+        return false;
+
+    // Mind Control has a 20-30y range; move closer if needed
+    if (bestDist > 20.0f)
+    {
+        if (bot->HasUnitState(UNIT_STATE_CASTING))
+            bot->CastStop();
+        return MoveNear(addUnit, 16.0f, MovementPriority::MOVEMENT_COMBAT);
+    }
+
+    // If we are already casting Mind Control, hold the tick so we don't interrupt ourselves
+    if (Spell* cur = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+        if (SpellInfo const* info = cur->GetSpellInfo())
+            if (ActIEquals(std::string(info->SpellName[0]), _charmSpell))
+                return true;
+
+    if (bot->HasUnitState(UNIT_STATE_CASTING))
+        bot->CastStop();
+
+    return botAI->CastSpell(_charmSpell, addUnit);
+}
+
+// ---------------------------------------------------------------------------
+// park_add (off-tank holds named adds at an offset AWAY from boss/raid)
+// ---------------------------------------------------------------------------
+void JsonParkAddAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _addTokens = JsonSplit(JsonKv(qual, "add"), ',');
+    _boss = JsonKv(qual, "boss");
+    _hasPos = (JsonKv(qual, "haspos", "0") == "1");
+    _x = (float)std::atof(JsonKv(qual, "x", "0").c_str());
+    _y = (float)std::atof(JsonKv(qual, "y", "0").c_str());
+    _z = (float)std::atof(JsonKv(qual, "z", "0").c_str());
+    _offset = (float)std::atof(JsonKv(qual, "offset", "25.0").c_str());
+    _angle = (float)std::atof(JsonKv(qual, "angle", "3.14159").c_str());
+    _taunt = (JsonKv(qual, "taunt", "1") != "0");
+    _tankIndex = std::atoi(JsonKv(qual, "index", "-1").c_str());
+}
+
+bool JsonParkAddAction::Execute(Event /*event*/)
+{
+    if (_addTokens.empty())
+        return false;
+    if (_tankIndex >= 0 && !botAI->IsAssistTankOfIndex(bot, (uint32)_tankIndex))
+        return false;
+
+    std::vector<Unit*> adds;
+    auto collectFrom = [&](GuidVector const& list)
+    {
+        for (ObjectGuid const& g : list)
+        {
+            Unit* u = botAI->GetUnit(g);
+            if (!u || !u->IsAlive() || u->IsCharmed())
+                continue;
+            bool match = false;
+            for (std::string const& tok : _addTokens)
+                if (MatchesNameOrEntry(botAI, u, tok))
+                {
+                    match = true;
+                    break;
+                }
+            if (!match)
+                continue;
+            if (std::find(adds.begin(), adds.end(), u) == adds.end())
+                adds.push_back(u);
+        }
+    };
+    collectFrom(AI_VALUE(GuidVector, "attackers"));
+    if (adds.empty())
+        collectFrom(AI_VALUE(GuidVector, "nearest npcs"));
+    if (adds.empty())
+        return false;
+
+    // Determine stable park coordinates: either explicit (x, y, z) or offset away from boss
+    bool havePark = _hasPos;
+    float parkX = _x, parkY = _y, parkZ = _z;
+    if (!havePark)
+    {
+        if (Unit* boss = ActFindBoss(botAI, context, _boss))
+        {
+            float baseX = boss->GetPositionX();
+            float baseY = boss->GetPositionY();
+            float baseZ = boss->GetPositionZ();
+            float bearing = _angle;
+            if (Creature* cr = boss->ToCreature())
+            {
+                Position const& home = cr->GetHomePosition();
+                baseX = home.GetPositionX();
+                baseY = home.GetPositionY();
+                baseZ = home.GetPositionZ();
+                bearing = home.GetOrientation() + _angle;
+            }
+            parkX = baseX + std::cos(bearing) * _offset;
+            parkY = baseY + std::sin(bearing) * _offset;
+            parkZ = baseZ;
+            havePark = true;
+        }
+    }
+
+    // Prefer an add not yet held by any tank; else keep threat on nearest add
+    Unit* loose = nullptr;
+    Unit* nearest = nullptr;
+    float looseDist = std::numeric_limits<float>::max();
+    float nearestDist = std::numeric_limits<float>::max();
+    for (Unit* add : adds)
+    {
+        float d = bot->GetExactDist2d(add);
+        if (d < nearestDist)
+        {
+            nearestDist = d;
+            nearest = add;
+        }
+        Unit* v = add->GetVictim();
+        bool heldByTank = v && v->ToPlayer() && botAI->IsTank(v->ToPlayer());
+        if (!heldByTank && d < looseDist)
+        {
+            looseDist = d;
+            loose = add;
+        }
+    }
+
+    Unit* target = loose ? loose : nearest;
+    if (!target)
+        return false;
+
+    if (bot->GetVictim() != target)
+        return Attack(target);
+
+    if (_taunt && target->GetVictim() != bot)
+        return botAI->DoSpecificAction("taunt spell", Event(), true);
+
+    if (havePark && bot->GetExactDist2d(parkX, parkY) > 6.0f)
+        return MoveTo(bot->GetMapId(), parkX, parkY, parkZ, false, false, false, false,
+                      MovementPriority::MOVEMENT_COMBAT);
+
+    // Parked and holding threat -> yield so normal tank rotation builds threat on the parked add
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// seek_object (move to nearest GameObject or NPC: Ice Blocks, Spores, Portals)
+// ---------------------------------------------------------------------------
+void JsonSeekObjectAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _objToken = JsonKv(qual, "obj");
+    _isNpc = (JsonKv(qual, "kind", "go") == "npc");
+    _searchRange = (float)std::atof(JsonKv(qual, "range", "60.0").c_str());
+    _stopDist = (float)std::atof(JsonKv(qual, "dist", "2.5").c_str());
+    _hold = (JsonKv(qual, "hold", "0") == "1");
+}
+
+bool JsonSeekObjectAction::Execute(Event /*event*/)
+{
+    if (_objToken.empty())
+        return false;
+
+    WorldObject* best = nullptr;
+    float bestDist = std::numeric_limits<float>::max();
+
+    if (_isNpc)
+    {
+        GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
+        for (ObjectGuid const& g : npcs)
+        {
+            Unit* u = botAI->GetUnit(g);
+            if (!u || !u->IsAlive() || !MatchesNameOrEntry(botAI, u, _objToken))
+                continue;
+            float d = bot->GetExactDist2d(u);
+            if (d <= _searchRange && d < bestDist)
+            {
+                bestDist = d;
+                best = u;
+            }
+        }
+    }
+    else
+    {
+        std::list<WorldObject*> objs;
+        Acore::AllWorldObjectsInRange check(bot, _searchRange);
+        Acore::WorldObjectListSearcher<Acore::AllWorldObjectsInRange> searcher(
+            bot, objs, check, GRID_MAP_TYPE_MASK_GAMEOBJECT);
+        Cell::VisitObjects(bot, searcher, _searchRange);
+
+        bool isId = ActIsDigits(_objToken);
+        uint32 entry = isId ? (uint32)std::strtoul(_objToken.c_str(), nullptr, 10) : 0;
+        for (WorldObject* obj : objs)
+        {
+            if (obj->GetTypeId() != TYPEID_GAMEOBJECT)
+                continue;
+            GameObject* go = static_cast<GameObject*>(obj);
+            bool match = isId ? (go->GetEntry() == entry) : botAI->EqualLowercaseName(go->GetName(), _objToken);
+            if (!match)
+                continue;
+            float d = bot->GetExactDist2d(go);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                best = go;
+            }
+        }
+    }
+
+    if (!best)
+        return false;
+
+    if (bestDist <= _stopDist)
+        return _hold;
+
+    return MoveTo(bot->GetMapId(), best->GetPositionX(), best->GetPositionY(), best->GetPositionZ(),
+                  false, false, false, false, MovementPriority::MOVEMENT_COMBAT);
+}
+
+// ---------------------------------------------------------------------------
+// avoid_object (flee from nearest GameObject or NPC within radius)
+// ---------------------------------------------------------------------------
+void JsonAvoidObjectAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _objToken = JsonKv(qual, "obj");
+    _isNpc = (JsonKv(qual, "kind", "go") == "npc");
+    _radius = (float)std::atof(JsonKv(qual, "radius", "8.0").c_str());
+    _minInterval = (uint32)std::strtoul(JsonKv(qual, "interval", "700").c_str(), nullptr, 10);
+}
+
+bool JsonAvoidObjectAction::Execute(Event /*event*/)
+{
+    if (_objToken.empty())
+        return false;
+
+    WorldObject* nearest = nullptr;
+    float bestDist = _radius;
+
+    if (_isNpc)
+    {
+        GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
+        for (ObjectGuid const& g : npcs)
+        {
+            Unit* u = botAI->GetUnit(g);
+            if (!u || !u->IsAlive() || !MatchesNameOrEntry(botAI, u, _objToken))
+                continue;
+            float d = bot->GetExactDist2d(u);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                nearest = u;
+            }
+        }
+    }
+    else
+    {
+        std::list<WorldObject*> objs;
+        Acore::AllWorldObjectsInRange check(bot, _radius + 5.0f);
+        Acore::WorldObjectListSearcher<Acore::AllWorldObjectsInRange> searcher(
+            bot, objs, check, GRID_MAP_TYPE_MASK_GAMEOBJECT);
+        Cell::VisitObjects(bot, searcher, _radius + 5.0f);
+
+        bool isId = ActIsDigits(_objToken);
+        uint32 entry = isId ? (uint32)std::strtoul(_objToken.c_str(), nullptr, 10) : 0;
+        for (WorldObject* obj : objs)
+        {
+            if (obj->GetTypeId() != TYPEID_GAMEOBJECT)
+                continue;
+            GameObject* go = static_cast<GameObject*>(obj);
+            bool match = isId ? (go->GetEntry() == entry) : botAI->EqualLowercaseName(go->GetName(), _objToken);
+            if (!match)
+                continue;
+            float d = bot->GetExactDist2d(go);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                nearest = go;
+            }
+        }
+    }
+
+    if (!nearest)
+        return false;
+
+    if (bot->HasUnitState(UNIT_STATE_CASTING))
+        bot->CastStop();
+
+    return FleePosition(nearest->GetPosition(), _radius + 2.0f, _minInterval);
 }
