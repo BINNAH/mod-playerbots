@@ -16,6 +16,7 @@
 #include "Define.h"
 #include "Group.h"
 #include "GuildMgr.h"
+#include "MapMgr.h"
 #include "ObjectAccessor.h"
 #include "ObjectGuid.h"
 #include "ObjectMgr.h"
@@ -285,9 +286,17 @@ void PlayerbotHolder::HandlePlayerBotLoginCallback(PlayerbotLoginQueryHolder con
 
 void PlayerbotHolder::UpdateSessions()
 {
+    bool const simFastForward = Acore::SimClock::IsFastForwarding();
+    uint32 const simFocusMapId = simFastForward ? sMapMgr->GetSimFocusMapId() : 0;
+    uint32 const simFocusInstId = simFastForward ? sMapMgr->GetSimFocusInstanceId() : 0;
+
     for (PlayerBotMap::const_iterator itr = GetPlayerBotsBegin(); itr != GetPlayerBotsEnd(); ++itr)
     {
         Player* const bot = itr->second;
+        if (simFastForward && simFocusInstId != 0 &&
+            (bot->GetInstanceId() != simFocusInstId || bot->GetMapId() != simFocusMapId))
+            continue;
+
         // Nothing else drives a headless session's async query, transaction and holder callbacks
         bot->GetSession()->ProcessQueryCallbacks();
         if (bot->IsBeingTeleported())
