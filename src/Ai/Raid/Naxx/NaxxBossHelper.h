@@ -57,10 +57,10 @@ inline bool HeiganIsFastDancing(PlayerbotAI* botAI, Unit* heigan)
     if (!heigan)
         return false;
 
-    if (botAI->HasAura(NaxxSpellIds::TeleportSelf, heigan))
+    if (heigan->HasAura(NaxxSpellIds::TeleportSelf))
         return true;
 
-    if (botAI->HasAura(NaxxSpellIds::PlagueCloud, heigan))
+    if (heigan->HasAura(NaxxSpellIds::PlagueCloud))
         return true;
 
     if (heigan->HasUnitState(UNIT_STATE_CASTING))
@@ -1444,7 +1444,7 @@ public:
     {
         if (!_unit)
             return false;
-        return _unit->GetHealthPct() < 30.0f || botAI->HasAura(SPELL_FRENZY, _unit);
+        return _unit->GetHealthPct() < 30.0f || _unit->HasAura(SPELL_FRENZY);
     }
     // True in the short window just before the next predicted Web Spray. Lets
     // the tank's defensive and the healers' externals (Hand of Sacrifice /
@@ -1501,7 +1501,7 @@ private:
             _combat_start_ms = now;
             _next_web_spray_ms = now + WEB_SPRAY_INTERVAL_MS;
         }
-        bool seen = botAI->HasAura(SPELL_WEB_SPRAY, bot);
+        bool seen = bot->HasAura(SPELL_WEB_SPRAY);
         if (seen && !_web_spray_aura_seen)
             _next_web_spray_ms = now + WEB_SPRAY_INTERVAL_MS;
         _web_spray_aura_seen = seen;

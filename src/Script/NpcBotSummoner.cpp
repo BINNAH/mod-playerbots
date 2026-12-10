@@ -17,6 +17,7 @@
 #include "ChatHelper.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
+#include "PlayerbotsDatabase.h"
 #include "EmblemShopMgr.h"
 #include "EmblemShopUpgrades.h"
 #include "EmblemVendorCache.h"
@@ -236,7 +237,7 @@ namespace
     {
         std::ostringstream out;
         out << masterAccount;
-        if (sPlayerbotAIConfig.allowTrustedAccountBots)
+        if (sPlayerbotAIConfig.AllowTrustedAccountBots)
         {
             QueryResult linkResult = PlayerbotsDatabase.Query(
                 "SELECT linked_account_id FROM playerbots_account_links WHERE account_id = {}",
@@ -793,7 +794,7 @@ public:
         if (botAccount != masterAccount)
         {
             PlayerbotMgr* botMgr = GET_PLAYERBOT_MGR(player);
-            bool linked = sPlayerbotAIConfig.allowTrustedAccountBots && botMgr
+            bool linked = sPlayerbotAIConfig.AllowTrustedAccountBots && botMgr
                        && botMgr->IsAccountLinked(masterAccount, botAccount);
             if (!linked)
             {

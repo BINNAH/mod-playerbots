@@ -27,6 +27,8 @@ public:
     }
 };
 
+#include "SpellHistory.h"
+
 // True if this (dead) druid still has a Rebirth rank known AND off cooldown, i.e.
 // rezzing them would actually hand a battle rez back to the raid.
 static bool DruidHasRebirthReady(Player* player)
@@ -37,7 +39,7 @@ static bool DruidHasRebirthReady(Player* player)
     // Rebirth ranks 1-7 (3.3.5a).
     static const uint32 rebirthRanks[] = {20484, 20739, 20742, 20747, 20748, 26994, 48477};
     for (uint32 spellId : rebirthRanks)
-        if (player->HasSpell(spellId) && !player->HasSpellCooldown(spellId))
+        if (player->HasSpell(spellId) && !player->GetSpellHistory()->HasCooldown(spellId))
             return true;
 
     return false;

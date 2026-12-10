@@ -557,7 +557,7 @@ bool JsonPreCastWindowTrigger::AnchorObserved(Unit* boss)
 
     if (_spellIsId)
     {
-        if (botAI->HasAura(_spellId, bot))
+        if (bot->HasAura(_spellId))
             return true;
         for (CurrentSpellTypes slot : {CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL})
             if (Spell* s = boss->GetCurrentSpell(slot))

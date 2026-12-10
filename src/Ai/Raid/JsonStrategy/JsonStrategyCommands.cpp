@@ -79,8 +79,7 @@ static void AnnounceToGroup(Player* master, std::string const& msg)
 
     WorldPacket data;
     ChatMsg type = group->isRaidGroup() ? CHAT_MSG_RAID : CHAT_MSG_PARTY;
-    ChatHandler::BuildChatPacket(data, type, msg, LANG_UNIVERSAL, CHAT_TAG_NONE, speaker->GetGUID(),
-                                 speaker->GetName());
+    ChatHandler::BuildChatPacket(data, type, LANG_UNIVERSAL, speaker, nullptr, msg);
     group->BroadcastPacket(&data, false);
 }
 
