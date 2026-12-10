@@ -246,6 +246,46 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
         out = "json addsnear::" + q;
         return true;
     }
+    if (shape == "aggro_by")
+    {
+        // add: a creature name, an entry id, or an array mixing both (union --
+        // a unit matching ANY token, and currently on the bot, counts). Same
+        // encoding as adds_near, minus 'of' (always measured from the bot).
+        std::string add;
+        auto appendAdd = [&add](json const& el)
+        {
+            if (!add.empty())
+                add += ",";
+            add += el.is_number_integer() ? std::to_string(el.get<int>())
+                                          : el.get<std::string>();
+        };
+        if (t.contains("add"))
+        {
+            if (t["add"].is_array())
+                for (auto const& el : t["add"])
+                    appendAdd(el);
+            else
+                appendAdd(t["add"]);
+        }
+        if (add.empty())
+        {
+            errors.push_back(fname + ": aggro_by needs an 'add' (name or entry id)");
+            return false;
+        }
+        float range = t.value("range", 0.0f);
+        uint32 count = t.value("count", 1u);
+        char rbuf[32];
+        std::snprintf(rbuf, sizeof(rbuf), "%.4f", range);
+        std::string q = "add=" + add + "|range=" + rbuf + "|count=" + std::to_string(count);
+        std::string role = t.value("role", std::string());
+        if (!role.empty())
+            q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        out = "json aggroby::" + q;
+        return true;
+    }
     if (shape == "target_hp_ahead")
     {
         // others: a creature name ("feugen"), an entry id, or an array mixing

@@ -207,6 +207,40 @@ priority orbit rule whose trigger is `count: 6`, with the hold rule below it).
 { "shape": "adds_near", "add": ["stalagg", "feugen"], "count": 1 }
 ```
 
+### Trigger shape `aggro_by` (→ `JsonAggroByTrigger`)
+`adds_near` **plus a victim filter**: fires while at least `count` living creatures
+matching `add`, within `range` of the bot, are **currently attacking the bot**
+(`GetVictim() == bot`). The precise *"this add has actually turned on ME"* gate
+that `adds_near` (a pure proximity scan) can only approximate — a chow merely
+**passing by** en route to the boss trips `adds_near` but **not** `aggro_by`. Like
+`adds_near` the enumeration is a sight-range proximity scan, so it is
+**threat-independent** (it sees adds the bot has no aggro on — e.g. Gluth's chow,
+which are never `SetInCombatWithZone`). Measured **from the bot only** (no
+`of:boss`). Built for the **Gluth peel-and-drag**: a gate-camping kiter attacks the
+fresh Zombie Chow, and the instant the chow's victim flips to the kiter this fires
+the drag-to-OT rule (a high-priority `stack_point` at the off-tank anchor). It
+**auto-releases** when an off-tank out-threats and the chow's victim changes — so
+the kiter falls straight back to its camp rule with no latch to manage (the handoff
+*is* the trigger going inactive).
+
+| Field   | Type        | Default | Meaning                                                            |
+|---------|-------------|---------|--------------------------------------------------------------------|
+| `add`   | string\|int\|array | **req** | Add name(s)/entry id(s) whose victim to check. Array = union (any token). |
+| `range` | float       | `0`     | Max distance from the bot (`0` = anywhere in sight).               |
+| `count` | int         | `1`     | Minimum number on the bot for the trigger to fire.                 |
+| `role`  | string      | (all)   | Optional role filter (same tokens as `encounter_active`).          |
+| `class` | string      | (all)   | Optional class filter, AND-ed with `role`.                         |
+
+```json
+{ "shape": "aggro_by", "add": "zombie chow", "range": 20.0, "role": "ranged", "class": "mage" }
+```
+
+> **Pair it with a "walk home" camp rule that OUTRANKS the peel.** On Gluth the
+> kiter's camp `stack_point` sits **above** its peel `attack` in priority, so after
+> a drag it always returns to its own gate (the camp wins until parked, then yields
+> so the peel fires) instead of re-peeling the chow it just handed the off-tank at
+> the center. The drag rule (this trigger) outranks both. See `gluth.json`.
+
 ### Trigger shape `is_alive` (→ `JsonIsAliveTrigger`)
 The flicker-free **phase gate**: fires on the alive/dead state of named creatures
 read from the bot's **threat list** (`find target`). Because it's **threat-based**

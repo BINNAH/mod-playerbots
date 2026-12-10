@@ -166,7 +166,7 @@ list in `RAID_AI_INVENTORY.md`).
 | **T5** | In / near a hazard | Within radius of a hazard NPC or ground effect | entry/effect, radius | Trigger | FourHorsemenVoidZone, FlameTsunami, NightbaneCharredEarth |
 | **T6** | Timed / predicted window | Opening N seconds; incoming-mechanic pre-cast window; rotation schedule | timing | Trigger | FourHorsemenOpeningDefensive, IcehowlCharge, AkilzonStormIncoming |
 | **T7** | Encounter active | Boss engaged / in combat / pull detected | — | Trigger | AnubrekhanTrigger, AlarPullingBoss |
-| **T8** | Threat / aggro | Lost aggro, who-has-aggro, fixation (untauntable threat on self) | — | Trigger | ThaddiusLoseAggro, KaelThaladredFixated |
+| **T8** | Threat / aggro | Lost aggro, who-has-aggro, fixation (untauntable threat on self) | add, range, count | Trigger | ThaddiusLoseAggro, KaelThaladredFixated; **generic shape `aggro_by`** ("an add of name X has turned on ME", `GetVictim()==bot`) — Gluth chow peel-and-drag |
 | **T9** | Formation / proximity | Too close to an ally, or outside an assigned spread slot | distance/slot | Trigger | GormokSpread, (spread checks) |
 | **T10** | Boss casting spell | A specific spell cast is in progress | spell ID | Trigger | OnyxiaDeepBreath, VoidReaverPounding, JanalaiFlameBreath |
 | **T11** | Add / NPC present | A named add/NPC spawned or is alive | entry | Trigger | PowerSpark, CuratorAstralFlare, HalazziSpiritLynx |

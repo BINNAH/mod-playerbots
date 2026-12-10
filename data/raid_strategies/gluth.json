@@ -1,10 +1,10 @@
 {
   "name": "gluth",
   "boss": "gluth",
-  "_comment": "Fully Level-2 Gluth (A3). Kiters split by class (mage = left chow gate, hunter = right gate); chow tanks (offtank2/3) hold the center gate + grab leakers; MT + offtank1 ping-pong Gluth on Mortal Wound (tank_swap, 3 stacks); all DPS burn chow at 5% on Decimate, else tunnel Gluth. Coords / spell lists / stack threshold are reload-tunable. If both kiters are the same class the left/right split can't separate them. A/B with .rjson off.",
+  "_comment": "Gluth (A3). Kiters CAMP their gate (mage=left, hunter=right) instead of orbiting -- they were missing spawns on the far arc of the ring. They peel the fresh chow at the gate, and the instant it turns on them (aggro_by) drag it to the center gate where offtank2/3 hold + grab it (OTs also intercept center-gate spawns directly). MT + offtank1 ping-pong Gluth on Mortal Wound (tank_swap, 3 stacks); all other DPS burn chow at 5% on Decimate, else tunnel Gluth. Coords/spells/stacks are reload-tunable. Needs the aggro_by trigger shape (rebuild). 25-man chow spawn from a RANDOM gate of three -- center is covered by the OTs.",
   "rules": [
     {
-      "_comment": "Main tank: hold Gluth at the NE anchor and ping-pong with the swap tank -- taunt back when the swap tank hits 3 Mortal Wound stacks, otherwise tank normally.",
+      "_comment": "Main tank: hold Gluth at the NE anchor; taunt back when the swap tank hits 3 Mortal Wound stacks, else tank normally.",
       "trigger": {
         "shape": "encounter_active",
         "role": "maintank"
@@ -40,7 +40,7 @@
       ]
     },
     {
-      "_comment": "Swap tank (offtank1): stands ready (does not attack Gluth) and only taunts when the main tank hits 3 Mortal Wound stacks, then goes ham until its own stacks force the swap back.",
+      "_comment": "Swap tank (offtank1): stands ready (does not attack Gluth), only taunts when the MT hits 3 Mortal Wound stacks, then goes ham until its own stacks force the swap back.",
       "trigger": {
         "shape": "encounter_active",
         "role": "offtank1",
@@ -61,7 +61,44 @@
       ]
     },
     {
-      "_comment": "Left kiter (mages): orbit a ring pulled in toward the center/spawn/tank zone (not the far left gate) and snare the nearest chow within 35y, so kited chow loop near the tanks. Never DPS Gluth.",
+      "_comment": "Left kiters (mages) DRAG: while a chow is on them (aggro_by), pull it to the center OT anchor and keep it snared. Beats their camp/peel below.",
+      "trigger": {
+        "shape": "aggro_by",
+        "add": "zombie chow",
+        "range": 20.0,
+        "role": "ranged",
+        "class": "mage"
+      },
+      "actions": [
+        {
+          "shape": "stack_point",
+          "params": {
+            "x": 3270.0,
+            "y": -3169.0,
+            "radius": 3.0
+          },
+          "priority": 8
+        },
+        {
+          "shape": "snare_area",
+          "params": {
+            "spells": [
+              "Cone of Cold",
+              "Frost Nova",
+              "Concussive Shot",
+              "Frost Trap",
+              "Multi-Shot"
+            ],
+            "add": "zombie chow",
+            "target": "nearest",
+            "range": 20.0
+          },
+          "priority": 7
+        }
+      ]
+    },
+    {
+      "_comment": "Left kiters (mages) CAMP+PEEL: hold just boss-side of the LEFT gate; snare+attack the chow that spawns there to take aggro. stack_point (prio 6 > peel) always walks them home first, so after a drag they return to the gate instead of re-peeling center chow. Never DPS Gluth.",
       "trigger": {
         "shape": "encounter_active",
         "role": "ranged",
@@ -70,6 +107,27 @@
       },
       "actions": [
         {
+          "shape": "stack_point",
+          "params": {
+            "x": 3258.0,
+            "y": -3133.5,
+            "radius": 3.0
+          },
+          "priority": 6
+        },
+        {
+          "shape": "attack",
+          "params": {
+            "targets": "zombie chow",
+            "boss": "",
+            "detect": "nearest",
+            "select": "nearest",
+            "sticky": true,
+            "max_range": 20
+          },
+          "priority": 5
+        },
+        {
           "shape": "snare_area",
           "params": {
             "spells": [
@@ -81,25 +139,51 @@
             ],
             "add": "zombie chow",
             "target": "nearest",
-            "range": 35.0
+            "range": 20.0
           },
-          "priority": 7
-        },
-        {
-          "shape": "orbit_point",
-          "params": {
-            "x": 3278.0,
-            "y": -3160.0,
-            "radius": 12.0,
-            "segments": 12,
-            "clockwise": true
-          },
-          "priority": 6
+          "priority": 4
         }
       ]
     },
     {
-      "_comment": "Right kiter (hunters): orbit a ring pulled in toward the center/tank zone (not the far right gate) and snare the nearest chow within 35y, so kited chow loop near the tanks. Never DPS Gluth (pets disabled below so they don't scatter the chow).",
+      "_comment": "Right kiters (hunters) DRAG: while a chow is on them (aggro_by), pull it to the center OT anchor and keep it snared.",
+      "trigger": {
+        "shape": "aggro_by",
+        "add": "zombie chow",
+        "range": 20.0,
+        "role": "ranged",
+        "class": "hunter"
+      },
+      "actions": [
+        {
+          "shape": "stack_point",
+          "params": {
+            "x": 3270.0,
+            "y": -3169.0,
+            "radius": 3.0
+          },
+          "priority": 8
+        },
+        {
+          "shape": "snare_area",
+          "params": {
+            "spells": [
+              "Cone of Cold",
+              "Frost Nova",
+              "Concussive Shot",
+              "Frost Trap",
+              "Multi-Shot"
+            ],
+            "add": "zombie chow",
+            "target": "nearest",
+            "range": 20.0
+          },
+          "priority": 7
+        }
+      ]
+    },
+    {
+      "_comment": "Right kiters (hunters) CAMP+PEEL: hold just boss-side of the RIGHT gate; snare+attack the chow that spawns there. Walk home (prio 6) after a drag. Never DPS Gluth (pets disabled in suppress so they don't scatter the chow).",
       "trigger": {
         "shape": "encounter_active",
         "role": "ranged",
@@ -108,6 +192,27 @@
       },
       "actions": [
         {
+          "shape": "stack_point",
+          "params": {
+            "x": 3306.6,
+            "y": -3181.1,
+            "radius": 3.0
+          },
+          "priority": 6
+        },
+        {
+          "shape": "attack",
+          "params": {
+            "targets": "zombie chow",
+            "boss": "",
+            "detect": "nearest",
+            "select": "nearest",
+            "sticky": true,
+            "max_range": 20
+          },
+          "priority": 5
+        },
+        {
           "shape": "snare_area",
           "params": {
             "spells": [
@@ -119,25 +224,14 @@
             ],
             "add": "zombie chow",
             "target": "nearest",
-            "range": 35.0
+            "range": 20.0
           },
-          "priority": 7
-        },
-        {
-          "shape": "orbit_point",
-          "params": {
-            "x": 3298.0,
-            "y": -3172.0,
-            "radius": 12.0,
-            "segments": 12,
-            "clockwise": true
-          },
-          "priority": 6
+          "priority": 4
         }
       ]
     },
     {
-      "_comment": "Ranged DPS + healers cluster SW of the tank (away from the north door); ranged fall through to attack Gluth, healers heal. (Kiters match 'ranged' but don't threaten Gluth, so this threat-detect rule skips them.)",
+      "_comment": "Ranged DPS + healers cluster SW of the tank (away from the north door); ranged fall through to attack Gluth, healers heal. (Kiters match 'ranged' but their camp/peel/drag rules outrank this, so it skips them.)",
       "trigger": {
         "shape": "encounter_active",
         "role": "ranged,healer"
@@ -171,7 +265,7 @@
       ]
     },
     {
-      "_comment": "Decimate burn: all DPS sticky-target the nearest chow while it's <=10% HP (the 5% post-Decimate window), else yield back to Gluth. max_range:40 keeps a sprinting chow in the candidate set; boss:\"\" so it never pulls a DPS onto Gluth.",
+      "_comment": "Decimate burn: all DPS sticky-target the nearest chow while it's <=10% HP (the 5% post-Decimate window), else yield back to Gluth. boss:\"\" so it never pulls a DPS onto Gluth.",
       "trigger": {
         "shape": "encounter_active",
         "role": "dps"
@@ -193,7 +287,7 @@
       ]
     },
     {
-      "_comment": "Chow tanks (offtank2/3): hold the SE pickup anchor (3307,-3194), AoE-threat the local pile (snare_area @12y), and chase the nearest leaker (attack, no range cap). stack_point hold:true parks them on the anchor when no chow are up. boss:\"\" so attack never falls back to Gluth.",
+      "_comment": "Chow tanks (offtank2/3): hold the CENTER gate anchor (3270,-3169) -- they intercept center-gate spawns directly AND receive the chow the left/right kiters drag in. AoE-threat the local pile (snare_area @12y) and chase the nearest leaker (attack, no range cap). stack_point hold:true parks them on the anchor between waves. boss:\"\" so attack never falls back to Gluth.",
       "trigger": {
         "shape": "encounter_active",
         "role": "offtank2,offtank3",
@@ -237,8 +331,8 @@
         {
           "shape": "stack_point",
           "params": {
-            "x": 3307.0,
-            "y": -3194.0,
+            "x": 3270.0,
+            "y": -3169.0,
             "radius": 5.0,
             "hold": true
           },
@@ -247,7 +341,7 @@
       ]
     },
     {
-      "_comment": "Chow tank kites a tight ring around the SE pickup anchor when swarmed (>=6 chow within 9y) so it isn't bursted down.",
+      "_comment": "Chow tank kites a tight ring around the center anchor when swarmed (>=6 chow within 9y) so it isn't bursted down.",
       "trigger": {
         "shape": "adds_near",
         "add": "zombie chow",
@@ -260,8 +354,8 @@
         {
           "shape": "orbit_point",
           "params": {
-            "x": 3307.0,
-            "y": -3194.0,
+            "x": 3270.0,
+            "y": -3169.0,
             "radius": 14.0,
             "segments": 16,
             "clockwise": true

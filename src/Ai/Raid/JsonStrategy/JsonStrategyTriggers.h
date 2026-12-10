@@ -59,6 +59,28 @@ public:
     std::string const getName() override { return "json addsnear::" + qualifier; }
 };
 
+// Shape "aggro_by": fires while at least `count` living creatures matching `add`,
+// within `range` of the bot, are CURRENTLY ATTACKING this bot (GetVictim() == bot).
+// adds_near + a victim filter: the precise "this add has actually turned on ME"
+// gate that adds_near (a pure proximity scan) can only approximate -- a chow
+// merely passing by en route to the boss trips adds_near but not aggro_by. Built
+// for the Gluth peel-and-drag: a gate-camping kiter attacks a fresh Zombie Chow,
+// and the instant the chow's victim flips to the kiter this fires the drag-to-OT
+// rule; it auto-releases when an off-tank out-threats and the chow's victim
+// changes, so the kiter falls back to its camp rule with no latch to manage.
+// Enumeration is a proximity scan ("nearest npcs"), so it is threat-independent
+// (chow are off the bot's attacker list -- never SetInCombatWithZone). Measured
+// from the bot only (no of=boss). `add` may be a name, entry id, or array union.
+// Qualifier: "add=<csv>|range=<f>|count=<n>|role=<csv>|class=<csv>".
+class JsonAggroByTrigger : public Trigger, public Qualified
+{
+public:
+    JsonAggroByTrigger(PlayerbotAI* ai) : Trigger(ai, "json aggroby") {}
+
+    bool IsActive() override;
+    std::string const getName() override { return "json aggroby::" + qualifier; }
+};
+
 // Shape "is_alive": fires on the alive/dead state of named creatures, read from
 // the bot's THREAT LIST ("find target") -- threat-based, so NO LOS and NO range
 // cap; it never flickers for a far / LOS-blocked bot (unlike adds_near, a

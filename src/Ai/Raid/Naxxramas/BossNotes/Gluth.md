@@ -69,9 +69,20 @@ against the 6-minute Berserk punctuated by the Decimate windows.
 
 ## Implications for bot AI / strategy authoring
 
-### Current C++ AI (no JSON strategy yet)
+### JSON strategy (`gluth.json`) + the C++ AI it A/B-swaps against
 
-No JSON strategy yet. The existing C++ AI handles this entirely:
+A full Level-2 `gluth.json` now exists (A/B with `.rjson off`). Its chow plan is a
+**camp-and-drag**, not the orbital kite: kiters (mage→left gate, hunter→right gate)
+**camp just boss-side of their gate** and peel the fresh chow there (the orbit ring
+was roaming them off the gate and missing spawns), then the moment the chow turns on
+them — the new **`aggro_by`** trigger (`GetVictim()==bot`) — they **drag it to the
+center gate** where offtank2/3 hold and out-threat it. The off-tanks anchor on the
+**center gate** so they also intercept the random center spawns directly. The camp
+`stack_point` outranks the peel `attack` so a kiter always walks home after a drag
+instead of re-peeling at the center; the drag rule outranks both. MT + offtank1 do
+the Mortal-Wound `tank_swap`; other DPS tunnel Gluth and pivot to 5% chow on Decimate.
+
+The existing C++ AI (used when json is off) handles this entirely:
 
 - **`GluthTrigger`** (`IsActive` = `UpdateBossAI() || GluthEngaged()`): fires the
   four Gluth actions for every bot from the pull, including kiters/off-tanks who
@@ -114,12 +125,16 @@ No JSON strategy yet. The existing C++ AI handles this entirely:
   stacks of an aura, the action is a taunt. Already handled in C++ and working.
   A JSON layer could wire `tank_swap` on `"mortal wound" stacks >= 5`, but the
   C++ implementation is solid and trusted.
-- **Zombie Chow handling (kiting / AoE / off-tank hold):** **hard-limit** for the
-  detailed per-class kite orbit behavior. The orbit movement math (bearing + KITE_LEAD
-  step, ring radius, flank anchors, escape blink/disengage) and the per-class snare
-  priority table (`CastZombieThreat`) cannot be expressed in current json-raid
-  primitives. Leave in C++. `tank_adds` could cover a simplified "chase and AoE"
-  but would miss the orbital kite logic entirely.
+- **Zombie Chow handling (kiting / AoE / off-tank hold):** the C++ keeps the
+  detailed **orbital kite** (bearing + KITE_LEAD step, ring radius, flank anchors,
+  escape blink/disengage) — that movement math stays C++. But a **simpler
+  camp-and-drag is now data-expressible** and is what `gluth.json` runs:
+  `stack_point` to camp the gate, `snare_area` (the data form of the per-class
+  `CastZombieThreat` table — list every class's snare, each bot fires its own),
+  `attack {detect:nearest}` to peel the off-threat chow, and the **`aggro_by`**
+  trigger → `stack_point` at the OT anchor to drag once a chow turns on the kiter.
+  This trades the orbital-kite finesse for "wait at the gate, grab, drag to the
+  off-tanks" — which is what the user wanted (the orbit missed spawns).
 - **Decimate burn pivot:** **reactive, data-expressible in concept** — trigger on
   chow HP ≤ 10% or on Decimate aura, action = attack chow. The current C++
   `GluthBurnAddsAction` already does this cleanly. A JSON `encounter_active` +

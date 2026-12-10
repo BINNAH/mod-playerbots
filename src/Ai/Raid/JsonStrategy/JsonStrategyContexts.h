@@ -67,6 +67,7 @@ public:
         creators["json encounter"] = &JsonStrategyTriggerContext::json_encounter;
         creators["json precast"] = &JsonStrategyTriggerContext::json_precast;
         creators["json addsnear"] = &JsonStrategyTriggerContext::json_addsnear;
+        creators["json aggroby"] = &JsonStrategyTriggerContext::json_aggroby;
         creators["json isalive"] = &JsonStrategyTriggerContext::json_isalive;
         creators["json hpahead"] = &JsonStrategyTriggerContext::json_hpahead;
         creators["json engage"] = &JsonStrategyTriggerContext::json_engage;
@@ -78,6 +79,7 @@ private:
     static Trigger* json_encounter(PlayerbotAI* ai) { return new JsonEncounterActiveTrigger(ai); }
     static Trigger* json_precast(PlayerbotAI* ai) { return new JsonPreCastWindowTrigger(ai); }
     static Trigger* json_addsnear(PlayerbotAI* ai) { return new JsonAddsNearTrigger(ai); }
+    static Trigger* json_aggroby(PlayerbotAI* ai) { return new JsonAggroByTrigger(ai); }
     static Trigger* json_isalive(PlayerbotAI* ai) { return new JsonIsAliveTrigger(ai); }
     static Trigger* json_hpahead(PlayerbotAI* ai) { return new JsonTargetHpAheadTrigger(ai); }
     static Trigger* json_engage(PlayerbotAI* ai) { return new JsonManualEngageTrigger(ai); }

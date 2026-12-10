@@ -338,6 +338,57 @@ bool JsonAddsNearTrigger::IsActive()
 }
 
 // ---------------------------------------------------------------------------
+// aggro_by -- adds_near + a victim filter: only count adds CURRENTLY on me.
+// ---------------------------------------------------------------------------
+bool JsonAggroByTrigger::IsActive()
+{
+    std::string add = JsonKv(qualifier, "add");
+    if (add.empty())
+        return false;
+    // add may be a comma-joined union of names/entries (the loader encodes an
+    // array this way) -- a unit matching ANY token counts toward 'count'.
+    std::vector<std::string> addTokens = JsonSplit(add, ',');
+
+    if (!RoleMatches(botAI, bot, JsonKv(qualifier, "role")))
+        return false;
+
+    if (!ClassMatches(bot, JsonKv(qualifier, "class")))
+        return false;
+
+    float range = (float)std::atof(JsonKv(qualifier, "range", "0").c_str());
+    uint32 count = (uint32)std::strtoul(JsonKv(qualifier, "count", "1").c_str(), nullptr, 10);
+
+    // Proximity scan (threat-independent): chow are never SetInCombatWithZone,
+    // so they are off the bot's attacker list -- enumerate by sight, then keep
+    // only the ones whose current victim is this bot.
+    GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
+
+    uint32 found = 0;
+    for (ObjectGuid const& guid : npcs)
+    {
+        Unit* unit = botAI->GetUnit(guid);
+        if (!unit || !unit->IsAlive())
+            continue;
+        bool matchesAdd = false;
+        for (std::string const& tok : addTokens)
+            if (MatchesNameOrEntry(botAI, unit, tok))
+            {
+                matchesAdd = true;
+                break;
+            }
+        if (!matchesAdd)
+            continue;
+        if (range > 0.0f && bot->GetExactDist2d(unit) > range)
+            continue;
+        if (unit->GetVictim() != bot)
+            continue;  // alive & near, but not actually on ME -> skip
+        if (++found >= count)
+            return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // is_alive
 // ---------------------------------------------------------------------------
 bool JsonIsAliveTrigger::IsActive()
