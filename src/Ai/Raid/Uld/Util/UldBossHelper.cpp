@@ -115,7 +115,7 @@ bool RazorscaleBossHelper::IsHarpoonReady(GameObject* harpoonGO)
     auto it = _harpoonCooldowns.find(harpoonGO->GetGUID());
     if (it != _harpoonCooldowns.end())
     {
-        time_t currentTime = std::time(nullptr);
+        time_t currentTime = static_cast<time_t>(GetEpochTime().count());
         time_t elapsedTime = currentTime - it->second;
         if (elapsedTime < HARPOON_COOLDOWN_DURATION)
             return false;
@@ -129,7 +129,7 @@ void RazorscaleBossHelper::SetHarpoonOnCooldown(GameObject* harpoonGO)
     if (!harpoonGO)
         return;
 
-    time_t currentTime = std::time(nullptr);
+    time_t currentTime = static_cast<time_t>(GetEpochTime().count());
     _harpoonCooldowns[harpoonGO->GetGUID()] = currentTime;
 }
 
@@ -206,7 +206,7 @@ bool RazorscaleBossHelper::CanSwapRoles() const
     }
 
     // Compare the current time against the stored time
-    std::time_t currentTime = std::time(nullptr);
+    std::time_t currentTime = static_cast<time_t>(GetEpochTime().count());
     std::time_t lastSwapTime = it->second;
 
     return (currentTime - lastSwapTime) >= _roleSwapCooldown;
@@ -275,5 +275,5 @@ void RazorscaleBossHelper::AssignRolesBasedOnHealth()
         return;
 
     // Set current time in the cooldown map for this bot to start cooldown
-    _lastRoleSwapTime[botGuid] = std::time(nullptr);
+    _lastRoleSwapTime[botGuid] = static_cast<time_t>(GetEpochTime().count());
 }

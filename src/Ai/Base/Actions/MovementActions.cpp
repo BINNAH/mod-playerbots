@@ -1367,7 +1367,7 @@ bool MovementAction::Flee(Unit* target)
 
     bool foundFlee = false;
     time_t lastFlee = AI_VALUE(LastMovement&, "last movement").lastFlee;
-    time_t now = time(0);
+    time_t now = static_cast<time_t>(GetEpochTime().count());
     uint32 fleeDelay = urand(2, sPlayerbotAIConfig.ReturnDelay / 1000);
 
     if (lastFlee)
@@ -1512,7 +1512,7 @@ bool MovementAction::Flee(Unit* target)
     bool result = MoveTo(target->GetMapId(), rx, ry, rz);
 
     if (result)
-        AI_VALUE(LastMovement&, "last movement").lastFlee = time(nullptr);
+        AI_VALUE(LastMovement&, "last movement").lastFlee = static_cast<time_t>(GetEpochTime().count());
 
     return result;
 }

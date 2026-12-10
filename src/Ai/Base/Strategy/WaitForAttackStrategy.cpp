@@ -45,11 +45,11 @@ bool WaitForAttackStrategy::ShouldWait(PlayerbotAI* botAI)
             {
                 if (combatStartTime == 0)
                 {
-                    combatStartTime = time(nullptr);
+                    combatStartTime = static_cast<time_t>(GetEpochTime().count());
                     context->GetValue<time_t>("combat start time")->Set(combatStartTime);
                 }
 
-                return time(nullptr) - combatStartTime < GetWaitTime(botAI);
+                return static_cast<time_t>(GetEpochTime().count()) - combatStartTime < GetWaitTime(botAI);
             }
         }
     }

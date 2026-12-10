@@ -1577,7 +1577,7 @@ void PlayerbotAI::ChangeEngine(BotState type)
 void PlayerbotAI::ChangeEngineOnCombat()
 {
     if (HasStrategy("wait for attack", BOT_STATE_COMBAT))
-        aiObjectContext->GetValue<time_t>("combat start time")->Set(time(nullptr));
+        aiObjectContext->GetValue<time_t>("combat start time")->Set(static_cast<time_t>(GetEpochTime().count()));
 
     if (HasStrategy("stay", BOT_STATE_COMBAT))
     {
@@ -3734,7 +3734,7 @@ bool PlayerbotAI::CastSpell(std::string const name, Unit* target, Item* itemTarg
     bool result = CastSpell(aiObjectContext->GetValue<uint32>("spell id", name)->Get(), target, itemTarget);
     if (result)
     {
-        aiObjectContext->GetValue<time_t>("last spell cast time", name)->Set(time(nullptr));
+        aiObjectContext->GetValue<time_t>("last spell cast time", name)->Set(static_cast<time_t>(GetEpochTime().count()));
     }
 
     return result;
@@ -4023,7 +4023,7 @@ bool PlayerbotAI::CastSpell(uint32 spellId, Unit* target, Item* itemTarget)
 
     // WaitForSpellCast(spell);
 
-    aiObjectContext->GetValue<LastSpellCast&>("last spell cast")->Get().Set(spellId, target->GetGUID(), time(nullptr));
+    aiObjectContext->GetValue<LastSpellCast&>("last spell cast")->Get().Set(spellId, target->GetGUID(), static_cast<time_t>(GetEpochTime().count()));
 
     aiObjectContext->GetValue<PositionMap&>("position")->Get()["random"].Reset();
 
@@ -4155,7 +4155,7 @@ bool PlayerbotAI::CastSpell(uint32 spellId, float x, float y, float z, Item* ite
         return false;
 
     // WaitForSpellCast(spell);
-    aiObjectContext->GetValue<LastSpellCast&>("last spell cast")->Get().Set(spellId, bot->GetGUID(), time(nullptr));
+    aiObjectContext->GetValue<LastSpellCast&>("last spell cast")->Get().Set(spellId, bot->GetGUID(), static_cast<time_t>(GetEpochTime().count()));
     aiObjectContext->GetValue<PositionMap&>("position")->Get()["random"].Reset();
 
     if (oldSel)

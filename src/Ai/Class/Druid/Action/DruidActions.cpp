@@ -69,7 +69,7 @@ bool CastThornsOnMainTankAction::Execute(Event event)
 
 bool CastWrathAction::isUseful()
 {
-    time_t now = time(nullptr);
+    time_t now = static_cast<time_t>(GetEpochTime().count());
     time_t solarTime = context->GetValue<time_t>("eclipse solar proc time")->Get();
     time_t lunarTime = context->GetValue<time_t>("eclipse lunar proc time")->Get();
 
@@ -102,7 +102,7 @@ bool CastWrathAction::isUseful()
 
 bool CastStarfireAction::isUseful()
 {
-    time_t now = time(nullptr);
+    time_t now = static_cast<time_t>(GetEpochTime().count());
     time_t solarTime = context->GetValue<time_t>("eclipse solar proc time")->Get();
     time_t lunarTime = context->GetValue<time_t>("eclipse lunar proc time")->Get();
 

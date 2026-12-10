@@ -21,7 +21,7 @@ bool StayActionBase::Stay()
 
     uint32 sitDelay = sPlayerbotAIConfig.SitDelay / 1000;
     time_t stayTime = AI_VALUE(time_t, "stay time");
-    time_t now = time(nullptr);
+    time_t now = static_cast<time_t>(GetEpochTime().count());
     if (!stayTime)
     {
         stayTime = now - urand(0, sitDelay / 2);

@@ -36,7 +36,7 @@ bool MoveStuckTrigger::IsActive()
 
     for (auto tPos : posVal->ValueLog())
     {
-        uint32 timePassed = time(0) - tPos.second;
+        uint32 timePassed = static_cast<time_t>(GetEpochTime().count()) - tPos.second;
 
         if (timePassed > 10 * MINUTE)
         {
@@ -120,7 +120,7 @@ bool MoveLongStuckTrigger::IsActive()
 
     for (auto tPos : posVal->ValueLog())
     {
-        uint32 timePassed = time(0) - tPos.second;
+        uint32 timePassed = static_cast<time_t>(GetEpochTime().count()) - tPos.second;
 
         if (timePassed > 15 * MINUTE)
         {

@@ -37,7 +37,7 @@ bool PullEndTrigger::IsActive()
     if (!target || !target->IsInWorld() || !target->IsAlive())
         return true;
 
-    time_t const secondsSincePullStarted = time(nullptr) - strategy->GetPullStartTime();
+    time_t const secondsSincePullStarted = static_cast<time_t>(GetEpochTime().count()) - strategy->GetPullStartTime();
     if (secondsSincePullStarted >= PullStrategy::GetMaxPullTime())
         return true;
 

@@ -549,7 +549,8 @@ public:
         PlayerbotHolder::UpdatePendingLogins();  // Headless sessions whose login holder is in flight
         sRandomPlayerbotMgr.UpdateSessions();  // Per-bot packet queues, world thread only
         PlayerbotWorldThreadProcessor::instance().Update(diff);
-        sRandomPlayerbotMgr.UpdateAI(diff);  // World thread only
+        if (!Acore::SimClock::IsFastForwarding())
+            sRandomPlayerbotMgr.UpdateAI(diff);  // Skip 500-bot overworld manager churn during headless raid fast-forward
     }
 
     // Fires after DBCs and WorldDatabase are fully loaded — the right window to

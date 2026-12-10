@@ -159,7 +159,7 @@ void PullStrategy::RequestPull(Unit* target, bool resetTime)
     SetTarget(target);
     pendingToStart = true;
     if (resetTime)
-        pullStartTime = time(nullptr);
+        pullStartTime = static_cast<time_t>(GetEpochTime().count());
 }
 
 void PullStrategy::OnPullStarted() { pendingToStart = false; }
