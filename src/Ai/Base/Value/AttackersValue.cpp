@@ -97,7 +97,7 @@ void AttackersValue::AddAttackersOf(Player* player, std::unordered_set<Unit*>& t
     for (auto const& [guid, ref] : player->GetThreatMgr().GetThreatenedByMeList())
     {
         Unit* attacker = ref->GetOwner();
-        if (!attacker)
+        if (!attacker || targets.find(attacker) != targets.end())
             continue;
 
         if (player->IsValidAttackTarget(attacker) &&

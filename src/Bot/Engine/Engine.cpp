@@ -452,7 +452,15 @@ Strategy* Engine::GetStrategy(std::string const name)
 
 void Engine::ProcessTriggers(bool minimal)
 {
-    std::unordered_map<Trigger*, Event> fires;
+    std::vector<std::pair<Trigger*, Event>> fires;
+    auto findFired = [&fires](Trigger* t) -> Event const*
+    {
+        for (auto const& kv : fires)
+            if (kv.first == t)
+                return &kv.second;
+        return nullptr;
+    };
+
     uint32 now = getMSTime();
     for (std::vector<TriggerNode*>::iterator i = triggers.begin(); i != triggers.end(); i++)
     {
@@ -470,7 +478,7 @@ void Engine::ProcessTriggers(bool minimal)
         if (!trigger)
             continue;
 
-        if (fires.find(trigger) != fires.end())
+        if (!fires.empty() && findFired(trigger))
             continue;
 
         if (testMode || trigger->needCheck(now))
@@ -490,20 +498,23 @@ void Engine::ProcessTriggers(bool minimal)
             if (trigger->IsBuffTrigger() && !trigger->IsDebuffTrigger())
                 botAI->forceRebuff.NoteBuffProposed();
 
-            fires[trigger] = event;
+            fires.emplace_back(trigger, std::move(event));
             LogAction("T:%s", trigger->getName().c_str());
         }
     }
 
-    for (std::vector<TriggerNode*>::iterator i = triggers.begin(); i != triggers.end(); i++)
+    if (!fires.empty())
     {
-        TriggerNode* node = *i;
-        Trigger* trigger = node->getTrigger();
-        if (fires.find(trigger) == fires.end())
-            continue;
+        for (std::vector<TriggerNode*>::iterator i = triggers.begin(); i != triggers.end(); i++)
+        {
+            TriggerNode* node = *i;
+            Trigger* trigger = node->getTrigger();
+            Event const* firedEvent = findFired(trigger);
+            if (!firedEvent)
+                continue;
 
-        Event event = fires[trigger];
-        MultiplyAndPush(node->getHandlers(), 0.0f, false, event, "trigger");
+            MultiplyAndPush(node->getHandlers(), 0.0f, false, *firedEvent, "trigger");
+        }
     }
 
     for (std::vector<TriggerNode*>::iterator i = triggers.begin(); i != triggers.end(); i++)
