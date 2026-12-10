@@ -38,6 +38,18 @@ public:
     void Set(ObjectGuid bot, bool on);
     bool IsActive(ObjectGuid bot) const;
 
+    // Suppress ALL instance strategies (both C++ and json-raid) for a bot.
+    // Used by headless simulator `mode=none` for pure baseline blind pulls.
+    void SetSuppressed(ObjectGuid bot, bool on);
+    bool IsSuppressed(ObjectGuid bot) const;
+
+    // Lightweight per-pull trigger telemetry (world thread only; zero cost when off).
+    void SetTelemetryEnabled(bool on) { _telemetryEnabled = on; }
+    bool IsTelemetryEnabled() const { return _telemetryEnabled; }
+    void ClearTelemetry() { _triggerHits.clear(); }
+    void RecordTriggerHit(std::string const& boss, std::string const& triggerName);
+    std::map<std::string, uint32> const& TriggerHits() const { return _triggerHits; }
+
     // Manual "call the pull" flag, set by `.rjson pull` and cleared by `.rjson
     // stop`/`off`. Read by the `manual_engage` trigger so tanks pre-position and
     // pull their assigned add ON COMMAND, instead of waiting for something to
@@ -64,8 +76,11 @@ public:
 private:
     RaidJsonMode() = default;
     std::set<ObjectGuid> _bots;
+    std::set<ObjectGuid> _suppressed;
     std::map<ObjectGuid, std::string> _engaged;  // bot -> pull boss name ("" = any)
     uint32 _pullEpoch = 0;
+    bool _telemetryEnabled = false;
+    std::map<std::string, uint32> _triggerHits;  // "boss|trigger" -> active count
 };
 
 // One action under a trigger. `name` is the fully-resolved factory name

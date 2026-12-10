@@ -18,11 +18,12 @@ using namespace Acore::ChatCommands;
 // the JSON rules don't double-fire against it. `.rjson off` restores via
 // ApplyInstanceStrategies, so it doesn't need this list.
 static std::vector<std::string> const kInstanceStrategies = {
-    "aq20", "bwl", "karazhan", "gruulslair", "icc", "magtheridon", "moltencore",
-    "naxx", "onyxia", "ssc", "tbc-ac", "tempestkeep", "ulduar", "voa", "wotlk-an", "wotlk-cos",
-    "wotlk-dtk", "wotlk-eoe", "wotlk-fos", "wotlk-gd", "wotlk-hol", "wotlk-hor",
-    "wotlk-hos", "wotlk-nex", "wotlk-occ", "wotlk-ok", "wotlk-os", "wotlk-pos",
-    "wotlk-toc", "wotlk-uk", "wotlk-up", "wotlk-vh", "zulaman"
+    "aq20", "aq40", "blacktemple", "bwl", "gruulslair", "hyjal", "icc", "karazhan", "magtheridon",
+    "moltencore", "naxx", "onyxia", "rs", "ssc", "tbc-ac", "tbc-mech", "tbc-mgt", "tbc-ramp",
+    "tbc-seth", "tbc-ub", "tempestkeep", "toc", "ulduar", "voa", "wotlk-an", "wotlk-cos", "wotlk-dtk",
+    "wotlk-eoe", "wotlk-fos", "wotlk-gd", "wotlk-hol", "wotlk-hos", "wotlk-nex", "wotlk-occ",
+    "wotlk-ok", "wotlk-os", "wotlk-pos", "wotlk-toc", "wotlk-uk", "wotlk-up", "wotlk-vh",
+    "zulaman", "zulgurub"
 };
 
 static Player* MasterFromHandler(ChatHandler* handler)

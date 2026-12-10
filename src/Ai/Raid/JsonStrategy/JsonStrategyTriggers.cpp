@@ -653,7 +653,10 @@ bool JsonScopedTrigger::IsActive()
     if (!JsonBossActive(bot, _boss))
         return false;
     Trigger* in = Inner();
-    return in && in->IsActive();
+    bool active = in && in->IsActive();
+    if (active && RaidJsonMode::instance().IsTelemetryEnabled())
+        RaidJsonMode::instance().RecordTriggerHit(_boss, _innerName);
+    return active;
 }
 
 std::vector<NextAction> JsonScopedTrigger::getHandlers()

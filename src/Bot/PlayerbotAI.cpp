@@ -1768,6 +1768,16 @@ void PlayerbotAI::ApplyInstanceStrategies(uint32 mapId, bool tellMaster)
         engines[BOT_STATE_NON_COMBAT]->removeStrategy(strat);
     }
 
+    // Headless raid simulator / explicit "no boss AI" mode: strip all C++
+    // instance strategies AND keep json-raid off so baseline blind pulls run
+    // pure class/role AI with zero boss-specific scripting.
+    if (RaidJsonMode::instance().IsSuppressed(bot->GetGUID()))
+    {
+        engines[BOT_STATE_COMBAT]->removeStrategy("json-raid");
+        engines[BOT_STATE_NON_COMBAT]->removeStrategy("json-raid");
+        return;
+    }
+
     // json-raid EXCLUSIVITY (mod-solo-raid / json-raid subsystem). If this bot is
     // toggled into json-raid mode (`.rjson on`), it OWNS the instance AI: never
     // re-attach the C++ instance strategy on top of it. This function is re-run by
@@ -4798,6 +4808,10 @@ bool PlayerbotAI::AllowActive(ActivityType activityType)
     if (!bot || !bot->GetSession() || !bot->IsInWorld() || bot->IsBeingTeleported() ||
         bot->GetSession()->IsLoggingOut() || bot->IsDuringRemoveFromWorld())
         return false;
+
+    // explicitly forced active (e.g. headless raid simulation without a human client)
+    if (forceActive)
+        return true;
 
     // always allow packet handling (e.g. group invites, trade, loot, friend requests etc)
     if (activityType == PACKET_ACTIVITY)

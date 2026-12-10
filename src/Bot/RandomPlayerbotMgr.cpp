@@ -2925,22 +2925,27 @@ void RandomPlayerbotMgr::OnBotLoginInternal(Player* const bot)
         }
     }
 
-    // Run guild recovery/assignment at login to handle empty guild tables after restart.
-    if (sPlayerbotAIConfig.RandomBotGuildCount > 0)
+    // Only randombots should receive automatic guild / arena / XP-lock assignment.
+    // Real player alts logged in headless (e.g. raid simulator) must stay untouched.
+    if (IsRandomBot(bot))
     {
-        PlayerbotFactory factory(bot, bot->GetLevel());
-        factory.InitGuild();
-    }
+        // Run guild recovery/assignment at login to handle empty guild tables after restart.
+        if (sPlayerbotAIConfig.RandomBotGuildCount > 0)
+        {
+            PlayerbotFactory factory(bot, bot->GetLevel());
+            factory.InitGuild();
+        }
 
-    RandomPlayerbotFactory::AssignBotToArenaTeam(bot);
+        RandomPlayerbotFactory::AssignBotToArenaTeam(bot);
 
-    if (sPlayerbotAIConfig.RandomBotFixedLevel)
-    {
-        bot->SetPlayerFlag(PLAYER_FLAGS_NO_XP_GAIN);
-    }
-    else
-    {
-        bot->RemovePlayerFlag(PLAYER_FLAGS_NO_XP_GAIN);
+        if (sPlayerbotAIConfig.RandomBotFixedLevel)
+        {
+            bot->SetPlayerFlag(PLAYER_FLAGS_NO_XP_GAIN);
+        }
+        else
+        {
+            bot->RemovePlayerFlag(PLAYER_FLAGS_NO_XP_GAIN);
+        }
     }
 }
 

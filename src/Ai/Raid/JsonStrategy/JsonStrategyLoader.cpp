@@ -45,6 +45,25 @@ bool RaidJsonMode::IsActive(ObjectGuid bot) const
     return _bots.find(bot) != _bots.end();
 }
 
+void RaidJsonMode::SetSuppressed(ObjectGuid bot, bool on)
+{
+    if (on)
+        _suppressed.insert(bot);
+    else
+        _suppressed.erase(bot);
+}
+
+bool RaidJsonMode::IsSuppressed(ObjectGuid bot) const
+{
+    return _suppressed.find(bot) != _suppressed.end();
+}
+
+void RaidJsonMode::RecordTriggerHit(std::string const& boss, std::string const& triggerName)
+{
+    std::string key = boss.empty() ? triggerName : (boss + "|" + triggerName);
+    ++_triggerHits[key];
+}
+
 void RaidJsonMode::SetEngaged(ObjectGuid bot, bool on, std::string const& boss)
 {
     if (on)
