@@ -887,7 +887,7 @@ bool JsonTimedSafeZoneAction::Execute(Event /*event*/)
         // boss is unattackable for the phase anyway.
         if (_hold)
         {
-            botAI->InterruptSpell();
+            bot->CastStop();
             return true;
         }
         // Loose cadence (hold=0): yield so DPS / heal rotations run between
@@ -917,7 +917,7 @@ bool JsonTimedSafeZoneAction::Execute(Event /*event*/)
     // Default: hold the tick. MoveTo returns false once the move is a duplicate,
     // and yielding there would let a lower-priority cast halt the bot mid-floor.
     // Holding keeps the dance owning movement until the bot reaches the safe zone.
-    botAI->InterruptSpell();
+    bot->CastStop();
     MoveTo(bot->GetMapId(), x, y, _z, false, false, false, false,
            MovementPriority::MOVEMENT_COMBAT);
     return true;

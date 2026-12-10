@@ -1,30 +1,65 @@
 /*
- * Copyright (C) 2016+ AzerothCore <www.azerothcore.org>, released under GNU AGPL v3 license, you may redistribute it
- * and/or modify it under version 3 of the License, or (at your option), any later version.
+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
+ * or (at your option) any later version.
  */
 
 #include "SetCraftAction.h"
-
 #include "ChatHelper.h"
 #include "CraftValue.h"
 #include "Event.h"
+#include "PlayerbotTextMgr.h"
 #include "Playerbots.h"
 
+#include <array>
+
+static constexpr std::array<uint32, 10> CRAFTING_SKILLS = {
+    SKILL_ALCHEMY,
+    SKILL_BLACKSMITHING,
+    SKILL_COOKING,
+    SKILL_ENCHANTING,
+    SKILL_ENGINEERING,
+    SKILL_FIRST_AID,
+    SKILL_INSCRIPTION,
+    SKILL_JEWELCRAFTING,
+    SKILL_LEATHERWORKING,
+    SKILL_TAILORING,
+};
+
 std::map<uint32, SkillLineAbilityEntry const*> SetCraftAction::skillSpells;
+
+// Tells the bot's master through the usual channel, anyone else by whisper.
+static void Tell(PlayerbotAI* botAI, Player* player, std::string const& text)
+{
+    if (player == botAI->GetMaster())
+        botAI->TellMaster(text);
+    else
+        botAI->GetBot()->Whisper(text, LANG_UNIVERSAL, player);
+}
 
 bool SetCraftAction::Execute(Event event)
 {
     Player* master = GetMaster();
-    if (!master)
+    Player* requester = event.getOwner() ? event.getOwner() : master;
+    if (!requester)
         return false;
 
     std::string const link = event.getParam();
+    if (link.empty())
+    {
+        TellProfessions(requester);
+        return true;
+    }
+
+    if (!master)
+        return false;
 
     CraftData& data = AI_VALUE(CraftData&, "craft");
     if (link == "reset")
     {
         data.Reset();
-        botAI->TellMaster("I will not craft anything");
+        botAI->TellMaster(PlayerbotTextMgr::instance().GetBotTextOrDefault(
+            "craft_reset", "I will not craft anything", {}));
         return true;
     }
 
@@ -37,7 +72,8 @@ bool SetCraftAction::Execute(Event event)
     ItemIds itemIds = chat->parseItems(link);
     if (itemIds.empty())
     {
-        botAI->TellMaster("Usage: 'craft [itemId]' or 'craft reset'");
+        botAI->TellMaster(PlayerbotTextMgr::instance().GetBotTextOrDefault(
+            "craft_usage", "Usage: 'craft', 'craft [item link]', 'craft ?' or 'craft reset'", {}));
         return false;
     }
 
@@ -94,7 +130,8 @@ bool SetCraftAction::Execute(Event event)
 
     if (data.required.empty())
     {
-        botAI->TellMaster("I cannot craft this");
+        botAI->TellMaster(PlayerbotTextMgr::instance().GetBotTextOrDefault(
+            "craft_cannot_craft", "I cannot craft this", {}));
         return false;
     }
 
@@ -104,12 +141,36 @@ bool SetCraftAction::Execute(Event event)
     return true;
 }
 
+void SetCraftAction::TellProfessions(Player* requester)
+{
+    bool any = false;
+    for (uint32 skill : CRAFTING_SKILLS)
+    {
+        std::string const link = ChatHelper::FormatProfessionLink(bot, skill);
+        if (link.empty())
+            continue;
+
+        std::ostringstream out;
+        out << link << " " << bot->GetSkillValue(skill) << "/" << bot->GetMaxSkillValue(skill);
+        Tell(botAI, requester, out.str());
+        any = true;
+    }
+
+    if (!any)
+    {
+        Tell(botAI, requester,
+             PlayerbotTextMgr::instance().GetBotTextOrDefault("craft_no_professions",
+                                                              "I don't know any crafting professions", {}));
+    }
+}
+
 void SetCraftAction::TellCraft()
 {
     CraftData& data = AI_VALUE(CraftData&, "craft");
     if (data.IsEmpty())
     {
-        botAI->TellMaster("I will not craft anything");
+        botAI->TellMaster(PlayerbotTextMgr::instance().GetBotTextOrDefault(
+            "craft_reset", "I will not craft anything", {}));
         return;
     }
 
@@ -117,8 +178,7 @@ void SetCraftAction::TellCraft()
     if (!proto)
         return;
 
-    std::ostringstream out;
-    out << "I will craft " << chat->FormatItem(proto) << " using reagents: ";
+    std::ostringstream reagentsOut;
 
     bool first = true;
     for (std::map<uint32, uint32>::iterator i = data.required.begin(); i != data.required.end(); ++i)
@@ -130,20 +190,23 @@ void SetCraftAction::TellCraft()
         {
             if (first)
                 first = false;
-
             else
-                out << ", ";
+                reagentsOut << ", ";
 
-            out << chat->FormatItem(reagent, required);
+            reagentsOut << chat->FormatItem(reagent, required);
 
             uint32 given = data.obtained[item];
             if (given)
-                out << "|cffffff00(x" << given << " given)|r ";
+                reagentsOut << "|cffffff00(x" << given << " given)|r ";
         }
     }
 
-    out << " (craft fee: " << chat->formatMoney(GetCraftFee(data)) << ")";
-    botAI->TellMaster(out.str());
+    botAI->TellMaster(PlayerbotTextMgr::instance().GetBotTextOrDefault(
+        "craft_summary",
+        "I will craft %item using reagents: %reagents (craft fee: %money)",
+        {{"%item", chat->FormatItem(proto)},
+         {"%reagents", reagentsOut.str()},
+         {"%money", chat->formatMoney(GetCraftFee(data))}}));
 }
 
 uint32 SetCraftAction::GetCraftFee(CraftData& data)

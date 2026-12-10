@@ -1,41 +1,56 @@
-#include "AiObjectContext.h"
-#include "ActionContext.h"
-#include "ChatActionContext.h"
-#include "WorldPacketActionContext.h"
-#include "Ai/Raid/Aq20/RaidAq20ActionContext.h"
-#include "Ai/Raid/MoltenCore/RaidMcActionContext.h"
-#include "Ai/Raid/BlackwingLair/RaidBwlActionContext.h"
-#include "Ai/Raid/Karazhan/RaidKarazhanActionContext.h"
-#include "Ai/Raid/GruulsLair/RaidGruulsLairActionContext.h"
-#include "Ai/Raid/Naxxramas/RaidNaxxActionContext.h"
-#include "Ai/Raid/Magtheridon/RaidMagtheridonActionContext.h"
-#include "Ai/Raid/SerpentshrineCavern/RaidSSCActionContext.h"
-#include "Ai/Raid/TempestKeep/RaidTempestKeepActionContext.h"
-#include "Ai/Raid/ZulAman/RaidZulAmanActionContext.h"
-#include "Ai/Raid/ObsidianSanctum/RaidOsActionContext.h"
-#include "Ai/Raid/EyeOfEternity/RaidEoEActionContext.h"
-#include "Ai/Raid/VaultOfArchavon/RaidVoAActionContext.h"
-#include "Ai/Raid/Ulduar/RaidUlduarActionContext.h"
-#include "Ai/Raid/Onyxia/RaidOnyxiaActionContext.h"
-#include "Ai/Raid/Icecrown/RaidIccActionContext.h"
-#include "Ai/Raid/TrialOfTheCrusader/RaidTocActionContext.h"
-#include "Ai/Dungeon/TbcDungeonActionContext.h"
-#include "Ai/Dungeon/WotlkDungeonActionContext.h"
-#include "Ai/Raid/JsonStrategy/JsonStrategyContexts.h"
+/*
+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
+ * or (at your option) any later version.
+ */
 
-void AiObjectContext::BuildSharedActionContexts(SharedNamedObjectContextList<Action>& actionContexts)
+#include "Ai/Raid/JsonStrategy/JsonStrategyContexts.h"
+#include "Ai/Raid/TrialOfTheCrusader/RaidTocActionContext.h"
+
+#include "ActionContext.h"
+#include "AiObjectContext.h"
+#include "Aq20ActionContext.h"
+#include "Aq40ActionContext.h"
+#include "BTActionContext.h"
+#include "BWLActionContext.h"
+#include "ChatActionContext.h"
+#include "EoEActionContext.h"
+#include "GruulActionContext.h"
+#include "HyjalActionContext.h"
+#include "ICCActionContext.h"
+#include "KaraActionContext.h"
+#include "MCActionContext.h"
+#include "MagActionContext.h"
+#include "NaxxActionContext.h"
+#include "OSActionContext.h"
+#include "OnyActionContext.h"
+#include "RSActionContext.h"
+#include "SSCActionContext.h"
+#include "TKActionContext.h"
+#include "TbcDungeonActionContext.h"
+#include "UldActionContext.h"
+#include "VoAActionContext.h"
+#include "WorldPacketActionContext.h"
+#include "WotlkDungeonActionContext.h"
+#include "ZAActionContext.h"
+
+void AiObjectContext::BuildSharedActionContexts(
+    SharedNamedObjectContextList<Action>& actionContexts)
 {
     actionContexts.Add(new ActionContext());
     actionContexts.Add(new ChatActionContext());
     actionContexts.Add(new WorldPacketActionContext());
     actionContexts.Add(new RaidAq20ActionContext());
+    actionContexts.Add(new RaidAq40ActionContext());
     actionContexts.Add(new RaidMcActionContext());
     actionContexts.Add(new RaidBwlActionContext());
     actionContexts.Add(new RaidKarazhanActionContext());
     actionContexts.Add(new RaidGruulsLairActionContext());
     actionContexts.Add(new RaidMagtheridonActionContext());
-    actionContexts.Add(new RaidSSCActionContext());
+    actionContexts.Add(new RaidSscActionContext());
     actionContexts.Add(new RaidTempestKeepActionContext());
+    actionContexts.Add(new RaidHyjalActionContext());
+    actionContexts.Add(new RaidBlackTempleActionContext());
     actionContexts.Add(new RaidZulAmanActionContext());
     actionContexts.Add(new RaidNaxxActionContext());
     actionContexts.Add(new RaidOsActionContext());
@@ -45,7 +60,13 @@ void AiObjectContext::BuildSharedActionContexts(SharedNamedObjectContextList<Act
     actionContexts.Add(new RaidOnyxiaActionContext());
     actionContexts.Add(new RaidIccActionContext());
     actionContexts.Add(new RaidTocActionContext());
+    actionContexts.Add(new RaidRsActionContext());
     actionContexts.Add(new TbcDungeonAuchenaiCryptsActionContext());
+    actionContexts.Add(new TbcDungeonSethekkHallsActionContext());
+    actionContexts.Add(new TbcDungeonMechanarActionContext());
+    actionContexts.Add(new TbcDungeonUnderbogActionContext());
+    actionContexts.Add(new TbcDungeonMagistersTerraceActionContext());
+    actionContexts.Add(new TbcDungeonHellfireRampartsActionContext());
     actionContexts.Add(new WotlkDungeonUKActionContext());
     actionContexts.Add(new WotlkDungeonNexActionContext());
     actionContexts.Add(new WotlkDungeonANActionContext());

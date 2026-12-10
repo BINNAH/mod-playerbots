@@ -1,13 +1,15 @@
 /*
- * Copyright (C) 2016+ AzerothCore <www.azerothcore.org>, released under GNU AGPL v3 license, you may redistribute it
- * and/or modify it under version 3 of the License, or (at your option), any later version.
+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
+ * or (at your option) any later version.
  */
 
-#ifndef _PLAYERBOT_DRUIDACTIONS_H
-#define _PLAYERBOT_DRUIDACTIONS_H
+#ifndef PLAYERBOTS_DRUIDACTIONS_H
+#define PLAYERBOTS_DRUIDACTIONS_H
 
 #include "GenericSpellActions.h"
 #include "SharedDefines.h"
+#include "Value.h"
 
 class PlayerbotAI;
 class Unit;
@@ -64,7 +66,7 @@ class CastHealingTouchOnPartyAction : public HealPartyMemberAction
 {
 public:
     CastHealingTouchOnPartyAction(PlayerbotAI* botAI)
-        : HealPartyMemberAction(botAI, "healing touch", 50.0f, HealingManaEfficiency::LOW)
+        : HealPartyMemberAction(botAI, "healing touch", 50.0f, HealingManaEfficiency::MEDIUM)
     {
     }
 };
@@ -88,16 +90,16 @@ public:
     bool isUseful() override;
 };
 
-class CastMarkOfTheWildAction : public CastBuffSpellAction
+class CastMarkOfTheWildAction : public GroupBuffSpellAction
 {
 public:
-    CastMarkOfTheWildAction(PlayerbotAI* botAI) : CastBuffSpellAction(botAI, "mark of the wild") {}
+    CastMarkOfTheWildAction(PlayerbotAI* botAI) : GroupBuffSpellAction(botAI, "mark of the wild") {}
 };
 
-class CastMarkOfTheWildOnPartyAction : public BuffOnPartyAction
+class CastMarkOfTheWildOnPartyAction : public GroupBuffOnPartyAction
 {
 public:
-    CastMarkOfTheWildOnPartyAction(PlayerbotAI* botAI) : BuffOnPartyAction(botAI, "mark of the wild") {}
+    CastMarkOfTheWildOnPartyAction(PlayerbotAI* botAI) : GroupBuffOnPartyAction(botAI, "mark of the wild") {}
 };
 
 class CastSurvivalInstinctsAction : public CastBuffSpellAction
@@ -144,16 +146,11 @@ public:
     bool isUseful() override;
 };
 
-class CastOmenOfClarityAction : public CastBuffSpellAction
-{
-public:
-    CastOmenOfClarityAction(PlayerbotAI* botAI) : CastBuffSpellAction(botAI, "omen of clarity") {}
-};
-
 class CastWrathAction : public CastSpellAction
 {
 public:
     CastWrathAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "wrath") {}
+    bool isUseful() override;
 };
 
 class CastStarfallAction : public CastSpellAction
@@ -169,6 +166,16 @@ class CastHurricaneAction : public CastSpellAction
 public:
     CastHurricaneAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "hurricane") {}
     ActionThreatType getThreatType() override { return ActionThreatType::Aoe; }
+};
+
+inline constexpr uint32 SPELL_GLYPH_OF_TYPHOON = 62135;
+
+class CastTyphoonAction : public CastKnockbackSpellAction
+{
+public:
+    CastTyphoonAction(PlayerbotAI* botAI) : CastKnockbackSpellAction(botAI, "typhoon", SPELL_GLYPH_OF_TYPHOON) {}
+    ActionThreatType getThreatType() override { return ActionThreatType::Aoe; }
+    bool isUseful() override;
 };
 
 class CastMoonfireAction : public CastDebuffSpellAction
@@ -187,6 +194,7 @@ class CastStarfireAction : public CastSpellAction
 {
 public:
     CastStarfireAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "starfire") {}
+    bool isUseful() override;
 };
 
 class CastEntanglingRootsAction : public CastSpellAction
@@ -195,12 +203,11 @@ public:
     CastEntanglingRootsAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "entangling roots") {}
 };
 
-class CastEntanglingRootsCcAction : public CastSpellAction
+class CastEntanglingRootsCcAction : public CastCrowdControlSpellAction
 {
 public:
-    CastEntanglingRootsCcAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "entangling roots on cc") {}
+    CastEntanglingRootsCcAction(PlayerbotAI* botAI) : CastCrowdControlSpellAction(botAI, "entangling roots") {}
     Value<Unit*>* GetTargetValue() override;
-    bool Execute(Event event) override;
 };
 
 class CastHibernateAction : public CastSpellAction
@@ -209,12 +216,18 @@ public:
     CastHibernateAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "hibernate") {}
 };
 
-class CastHibernateCcAction : public CastSpellAction
+class CastHibernateCcAction : public CastCrowdControlSpellAction
 {
 public:
-    CastHibernateCcAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "hibernate on cc") {}
+    CastHibernateCcAction(PlayerbotAI* botAI) : CastCrowdControlSpellAction(botAI, "hibernate") {}
     Value<Unit*>* GetTargetValue() override;
-    bool Execute(Event event) override;
+};
+
+class CastCycloneCcAction : public CastCrowdControlSpellAction
+{
+public:
+    CastCycloneCcAction(PlayerbotAI* botAI) : CastCrowdControlSpellAction(botAI, "cyclone") {}
+    Value<Unit*>* GetTargetValue() override;
 };
 
 class CastNaturesGraspAction : public CastBuffSpellAction
@@ -266,6 +279,16 @@ public:
     std::string const GetTargetName() override { return "self target"; }
 };
 
+class CastInnervateOnHealerAction : public CastSpellAction
+{
+public:
+    CastInnervateOnHealerAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "innervate") {}
+
+    std::string const GetTargetName() override { return "healer low mana"; }
+    bool isPossible() override;
+    std::vector<NextAction> getPrerequisites() override;
+};
+
 class CastTranquilityAction : public CastAoeHealSpellAction
 {
 public:
@@ -284,8 +307,8 @@ public:
 class CastWildGrowthOnPartyAction : public HealPartyMemberAction
 {
 public:
-    CastWildGrowthOnPartyAction(PlayerbotAI* ai)
-        : HealPartyMemberAction(ai, "wild growth", 15.0f, HealingManaEfficiency::VERY_HIGH)
+    CastWildGrowthOnPartyAction(PlayerbotAI* botAI)
+        : HealPartyMemberAction(botAI, "wild growth", 15.0f, HealingManaEfficiency::VERY_HIGH)
     {
     }
 };
@@ -293,8 +316,8 @@ public:
 class CastPartySwiftmendAction : public HealPartyMemberAction
 {
 public:
-    CastPartySwiftmendAction(PlayerbotAI* ai)
-        : HealPartyMemberAction(ai, "swiftmend", 15.0f, HealingManaEfficiency::MEDIUM)
+    CastPartySwiftmendAction(PlayerbotAI* botAI)
+        : HealPartyMemberAction(botAI, "swiftmend", 15.0f, HealingManaEfficiency::MEDIUM)
     {
     }
 };
@@ -302,38 +325,40 @@ public:
 class CastPartyNourishAction : public HealPartyMemberAction
 {
 public:
-    CastPartyNourishAction(PlayerbotAI* ai) : HealPartyMemberAction(ai, "nourish", 25.0f, HealingManaEfficiency::LOW) {}
+    CastPartyNourishAction(PlayerbotAI* botAI) : HealPartyMemberAction(botAI, "nourish", 25.0f, HealingManaEfficiency::LOW) {}
 };
 
 class CastDruidRemoveCurseOnPartyAction : public CurePartyMemberAction
 {
 public:
-    CastDruidRemoveCurseOnPartyAction(PlayerbotAI* ai) : CurePartyMemberAction(ai, "remove curse", DISPEL_CURSE) {}
+    CastDruidRemoveCurseOnPartyAction(PlayerbotAI* botAI) : CurePartyMemberAction(botAI, "remove curse", DISPEL_CURSE) {}
 };
 
 class CastInsectSwarmOnAttackerAction : public CastDebuffSpellOnAttackerAction
 {
 public:
-    CastInsectSwarmOnAttackerAction(PlayerbotAI* ai) : CastDebuffSpellOnAttackerAction(ai, "insect swarm") {}
+    CastInsectSwarmOnAttackerAction(PlayerbotAI* botAI) : CastDebuffSpellOnAttackerAction(botAI, "insect swarm", true, 0.0f) {}
+    bool isUseful() override { return CastAuraSpellAction::isUseful(); }
 };
 
 class CastMoonfireOnAttackerAction : public CastDebuffSpellOnAttackerAction
 {
 public:
-    CastMoonfireOnAttackerAction(PlayerbotAI* ai) : CastDebuffSpellOnAttackerAction(ai, "moonfire") {}
+    CastMoonfireOnAttackerAction(PlayerbotAI* botAI) : CastDebuffSpellOnAttackerAction(botAI, "moonfire", true, 0.0f) {}
+    bool isUseful() override { return CastAuraSpellAction::isUseful(); }
 };
 
 class CastEnrageAction : public CastBuffSpellAction
 {
 public:
-    CastEnrageAction(PlayerbotAI* ai) : CastBuffSpellAction(ai, "enrage") {}
+    CastEnrageAction(PlayerbotAI* botAI) : CastBuffSpellAction(botAI, "enrage") {}
 };
 
 class CastRejuvenationOnNotFullAction : public HealPartyMemberAction
 {
 public:
-    CastRejuvenationOnNotFullAction(PlayerbotAI* ai)
-        : HealPartyMemberAction(ai, "rejuvenation", 5.0f, HealingManaEfficiency::VERY_HIGH)
+    CastRejuvenationOnNotFullAction(PlayerbotAI* botAI)
+        : HealPartyMemberAction(botAI, "rejuvenation", 5.0f, HealingManaEfficiency::VERY_HIGH)
     {
     }
     bool isUseful() override;
@@ -344,6 +369,53 @@ class CastForceOfNatureAction : public CastSpellAction
 {
 public:
     CastForceOfNatureAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "force of nature") {}
+};
+
+inline constexpr uint32 BLANKET_TARGET_CACHE_MS = 200;
+
+class BlanketHotTargetValue : public CalculatedValue<ObjectGuid>, public Qualified
+{
+public:
+    BlanketHotTargetValue(PlayerbotAI* botAI)
+        : CalculatedValue<ObjectGuid>(botAI, "blanket hot target", BLANKET_TARGET_CACHE_MS) {}
+
+protected:
+    ObjectGuid Calculate() override;
+};
+
+class CastBlanketHotAction : public CastHealingSpellAction
+{
+public:
+    CastBlanketHotAction(PlayerbotAI* botAI, std::string const& spell) : CastHealingSpellAction(botAI, spell) {}
+
+    Unit* GetTarget() override;
+    bool isUseful() override;
+};
+
+class CastRejuvenationBlanketAction : public CastBlanketHotAction
+{
+public:
+    CastRejuvenationBlanketAction(PlayerbotAI* botAI) : CastBlanketHotAction(botAI, "rejuvenation") {}
+    std::string const getName() override { return "rejuvenation blanket"; }
+};
+
+class CastWildGrowthBlanketAction : public CastBlanketHotAction
+{
+public:
+    CastWildGrowthBlanketAction(PlayerbotAI* botAI) : CastBlanketHotAction(botAI, "wild growth") {}
+    std::string const getName() override { return "wild growth blanket"; }
+};
+
+class EclipseSolarProcTimeValue : public ManualSetValue<time_t>
+{
+public:
+    EclipseSolarProcTimeValue(PlayerbotAI* botAI) : ManualSetValue<time_t>(botAI, 0) {}
+};
+
+class EclipseLunarProcTimeValue : public ManualSetValue<time_t>
+{
+public:
+    EclipseLunarProcTimeValue(PlayerbotAI* botAI) : ManualSetValue<time_t>(botAI, 0) {}
 };
 
 #endif

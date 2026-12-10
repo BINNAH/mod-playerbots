@@ -1,10 +1,11 @@
 /*
- * Copyright (C) 2016+ AzerothCore <www.azerothcore.org>, released under GNU AGPL v3 license, you may redistribute it
- * and/or modify it under version 3 of the License, or (at your option), any later version.
+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
+ * or (at your option) any later version.
  */
 
-#ifndef _PLAYERBOT_AIOBJECT_H
-#define _PLAYERBOT_AIOBJECT_H
+#ifndef PLAYERBOTS_AIOBJECT_H
+#define PLAYERBOTS_AIOBJECT_H
 
 #include "Common.h"
 #include "PlayerbotAIAware.h"
@@ -191,13 +192,6 @@ protected:
     public:                                                             \
         clazz(PlayerbotAI* botAI) : SnareTargetTrigger(botAI, spell) {} \
         bool IsActive() override;                                       \
-    }
-
-#define PROTECT_TRIGGER(clazz, spell)                                   \
-    class clazz : public ProtectPartyMemberTrigger                      \
-    {                                                                   \
-    public:                                                             \
-        clazz(PlayerbotAI* botAI) : ProtectPartyMemberTrigger(botAI) {} \
     }
 
 #define DEFLECT_TRIGGER(clazz, spell)                                    \
@@ -404,13 +398,6 @@ protected:
     {                                                                            \
     public:                                                                      \
         clazz(PlayerbotAI* botAI) : CastCrowdControlSpellAction(botAI, spell) {} \
-    }
-
-#define PROTECT_ACTION(clazz, spell)                                        \
-    class clazz : public CastProtectSpellAction                             \
-    {                                                                       \
-    public:                                                                 \
-        clazz(PlayerbotAI* botAI) : CastProtectSpellAction(botAI, spell) {} \
     }
 
 #define BEGIN_SPELL_ACTION(clazz, name)  \

@@ -1,42 +1,57 @@
-#include "AiObjectContext.h"
-#include "TriggerContext.h"
-#include "ChatTriggerContext.h"
-#include "WorldPacketTriggerContext.h"
-#include "Ai/Raid/Aq20/RaidAq20TriggerContext.h"
-#include "Ai/Raid/MoltenCore/RaidMcTriggerContext.h"
-#include "Ai/Raid/BlackwingLair/RaidBwlTriggerContext.h"
-#include "Ai/Raid/Karazhan/RaidKarazhanTriggerContext.h"
-#include "Ai/Raid/GruulsLair/RaidGruulsLairTriggerContext.h"
-#include "Ai/Raid/Magtheridon/RaidMagtheridonTriggerContext.h"
-#include "Ai/Raid/Naxxramas/RaidNaxxTriggerContext.h"
-#include "Ai/Raid/SerpentshrineCavern/RaidSSCTriggerContext.h"
-#include "Ai/Raid/TempestKeep/RaidTempestKeepTriggerContext.h"
-#include "Ai/Raid/ZulAman/RaidZulAmanTriggerContext.h"
-#include "Ai/Raid/ObsidianSanctum/RaidOsTriggerContext.h"
-#include "Ai/Raid/EyeOfEternity/RaidEoETriggerContext.h"
-#include "Ai/Raid/VaultOfArchavon/RaidVoATriggerContext.h"
-#include "Ai/Raid/Ulduar/RaidUlduarTriggerContext.h"
-#include "Ai/Raid/Onyxia/RaidOnyxiaTriggerContext.h"
-#include "Ai/Raid/Icecrown/RaidIccTriggerContext.h"
-#include "Ai/Raid/TrialOfTheCrusader/RaidTocTriggerContext.h"
-#include "Ai/Dungeon/TbcDungeonTriggerContext.h"
-#include "Ai/Dungeon/WotlkDungeonTriggerContext.h"
-#include "Ai/Raid/JsonStrategy/JsonStrategyContexts.h"
+/*
+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
+ * or (at your option) any later version.
+ */
 
-void AiObjectContext::BuildSharedTriggerContexts(SharedNamedObjectContextList<Trigger>& triggerContexts)
+#include "Ai/Raid/JsonStrategy/JsonStrategyContexts.h"
+#include "Ai/Raid/TrialOfTheCrusader/RaidTocTriggerContext.h"
+
+#include "AiObjectContext.h"
+#include "Aq20TriggerContext.h"
+#include "Aq40TriggerContext.h"
+#include "BTTriggerContext.h"
+#include "BWLTriggerContext.h"
+#include "ChatTriggerContext.h"
+#include "EoETriggerContext.h"
+#include "GruulTriggerContext.h"
+#include "HyjalTriggerContext.h"
+#include "ICCTriggerContext.h"
+#include "KaraTriggerContext.h"
+#include "MCTriggerContext.h"
+#include "MagTriggerContext.h"
+#include "NaxxTriggerContext.h"
+#include "OSTriggerContext.h"
+#include "OnyTriggerContext.h"
+#include "RSTriggerContext.h"
+#include "SSCTriggerContext.h"
+#include "TKTriggerContext.h"
+#include "TbcDungeonTriggerContext.h"
+#include "TriggerContext.h"
+#include "UldTriggerContext.h"
+#include "VoATriggerContext.h"
+#include "WorldPacketTriggerContext.h"
+#include "WotlkDungeonTriggerContext.h"
+#include "ZATriggerContext.h"
+
+void AiObjectContext::BuildSharedTriggerContexts(
+    SharedNamedObjectContextList<Trigger>& triggerContexts)
 {
     triggerContexts.Add(new TriggerContext());
     triggerContexts.Add(new ChatTriggerContext());
     triggerContexts.Add(new WorldPacketTriggerContext());
     triggerContexts.Add(new RaidAq20TriggerContext());
+    triggerContexts.Add(new RaidAq40TriggerContext());
     triggerContexts.Add(new RaidMcTriggerContext());
     triggerContexts.Add(new RaidBwlTriggerContext());
     triggerContexts.Add(new RaidKarazhanTriggerContext());
     triggerContexts.Add(new RaidGruulsLairTriggerContext());
     triggerContexts.Add(new RaidMagtheridonTriggerContext());
     triggerContexts.Add(new RaidNaxxTriggerContext());
-    triggerContexts.Add(new RaidSSCTriggerContext());
+    triggerContexts.Add(new RaidSscTriggerContext());
     triggerContexts.Add(new RaidTempestKeepTriggerContext());
+    triggerContexts.Add(new RaidHyjalTriggerContext());
+    triggerContexts.Add(new RaidBlackTempleTriggerContext());
     triggerContexts.Add(new RaidZulAmanTriggerContext());
     triggerContexts.Add(new RaidOsTriggerContext());
     triggerContexts.Add(new RaidEoETriggerContext());
@@ -45,7 +60,13 @@ void AiObjectContext::BuildSharedTriggerContexts(SharedNamedObjectContextList<Tr
     triggerContexts.Add(new RaidOnyxiaTriggerContext());
     triggerContexts.Add(new RaidIccTriggerContext());
     triggerContexts.Add(new RaidTocTriggerContext());
+    triggerContexts.Add(new RaidRsTriggerContext());
     triggerContexts.Add(new TbcDungeonAuchenaiCryptsTriggerContext());
+    triggerContexts.Add(new TbcDungeonSethekkHallsTriggerContext());
+    triggerContexts.Add(new TbcDungeonMechanarTriggerContext());
+    triggerContexts.Add(new TbcDungeonUnderbogTriggerContext());
+    triggerContexts.Add(new TbcDungeonMagistersTerraceTriggerContext());
+    triggerContexts.Add(new TbcDungeonHellfireRampartsTriggerContext());
     triggerContexts.Add(new WotlkDungeonUKTriggerContext());
     triggerContexts.Add(new WotlkDungeonNexTriggerContext());
     triggerContexts.Add(new WotlkDungeonANTriggerContext());

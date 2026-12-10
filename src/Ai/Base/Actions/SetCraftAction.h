@@ -1,14 +1,16 @@
 /*
- * Copyright (C) 2016+ AzerothCore <www.azerothcore.org>, released under GNU AGPL v3 license, you may redistribute it
- * and/or modify it under version 3 of the License, or (at your option), any later version.
+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
+ * or (at your option) any later version.
  */
 
-#ifndef _PLAYERBOT_SETCRAFTACTION_H
-#define _PLAYERBOT_SETCRAFTACTION_H
+#ifndef PLAYERBOTS_SETCRAFTACTION_H
+#define PLAYERBOTS_SETCRAFTACTION_H
 
 #include "Action.h"
 #include "CraftValue.h"
 
+class Player;
 class PlayerbotAI;
 
 struct SkillLineAbilityEntry;
@@ -24,6 +26,7 @@ public:
 
 private:
     void TellCraft();
+    void TellProfessions(Player* requester);
 
     static std::map<uint32, SkillLineAbilityEntry const*> skillSpells;
 };

@@ -1,18 +1,18 @@
 /*
- * Copyright (C) 2016+ AzerothCore <www.azerothcore.org>, released under GNU AGPL v3 license, you may redistribute it
- * and/or modify it under version 3 of the License, or (at your option), any later version.
+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
+ * or (at your option) any later version.
  */
 
 #include "EquipAction.h"
-#include <utility>
-
 #include "Event.h"
 #include "ItemCountValue.h"
+#include "ItemPackets.h"
 #include "ItemUsageValue.h"
 #include "ItemVisitors.h"
 #include "Playerbots.h"
 #include "StatsWeightCalculator.h"
-#include "ItemPackets.h"
+#include <utility>
 
 bool EquipAction::Execute(Event event)
 {
@@ -38,7 +38,7 @@ uint8 EquipAction::GetSmallestBagSlot()
     uint32 curSlots = 0;
     for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
     {
-        const Bag* const pBag = (Bag*)bot->GetItemByPos(INVENTORY_SLOT_BAG_0, bag);
+        Bag const* const pBag = (Bag*)bot->GetItemByPos(INVENTORY_SLOT_BAG_0, bag);
         if (pBag)
         {
             if (curBag > 0 && curSlots < pBag->GetBagSize())
@@ -66,7 +66,7 @@ void EquipAction::EquipItem(Item* item)
 {
     uint8 bagIndex = item->GetBagSlot();
     uint8 slot = item->GetSlot();
-    const ItemTemplate* itemProto = item->GetTemplate();
+    ItemTemplate const* itemProto = item->GetTemplate();
     uint32 itemId = itemProto->ItemId;
     uint8 invType = itemProto->InventoryType;
 
@@ -123,6 +123,9 @@ void EquipAction::EquipItem(Item* item)
         }
 
         uint8 dstSlot = botAI->FindEquipSlot(itemProto, NULL_SLOT, true);
+        if (itemProto->Class == ITEM_CLASS_QUIVER)
+            if (Bag* quiver = ItemUsageValue::GetEquippedQuiver(bot))
+                dstSlot = quiver->GetSlot();  // only one quiver can be equipped
 
         // Check if the item is a weapon and whether the bot can dual wield or use Titan Grip
         bool isWeapon = (itemProto->Class == ITEM_CLASS_WEAPON);
@@ -161,21 +164,21 @@ void EquipAction::EquipItem(Item* item)
             // Score every candidate against the slot it would occupy so that
             // spec-preferred weapon bonuses (Combat rogue slow MH / fast OH,
             // Fury slow 1H DW, Ret slow 2H, etc.) actually fire. Scoring with
-            // no slot makes ApplyPreferredSpecWeapons early-return 1.0×, and
+            // no slot makes ApplyPreferredSpecWeapons early-return 1.0x, and
             // an equal-iLvl fast dagger beats a slow fist on raw stats alone.
-            float newItemMHScore = calculator.CalculateItem(itemId, 0, EQUIPMENT_SLOT_MAINHAND);
-            float newItemOHScore = calculator.CalculateItem(itemId, 0, EQUIPMENT_SLOT_OFFHAND);
+            float newItemMHScore = calculator.CalculateItem(itemId, item->GetItemRandomPropertyId(), EQUIPMENT_SLOT_MAINHAND);
+            float newItemOHScore = calculator.CalculateItem(itemId, item->GetItemRandomPropertyId(), EQUIPMENT_SLOT_OFFHAND);
             float mainHandScore = mainHandItem
-                ? calculator.CalculateItem(mainHandItem->GetTemplate()->ItemId, 0, EQUIPMENT_SLOT_MAINHAND)
+                ? calculator.CalculateItem(mainHandItem->GetTemplate()->ItemId, mainHandItem->GetItemRandomPropertyId(), EQUIPMENT_SLOT_MAINHAND)
                 : 0.0f;
             float offHandScore = offHandItem
-                ? calculator.CalculateItem(offHandItem->GetTemplate()->ItemId, 0, EQUIPMENT_SLOT_OFFHAND)
+                ? calculator.CalculateItem(offHandItem->GetTemplate()->ItemId, offHandItem->GetItemRandomPropertyId(), EQUIPMENT_SLOT_OFFHAND)
                 : 0.0f;
             // For the "demote old MH to OH" check below: rescore the current MH
-            // as if it were in OH. A slow MH inherits a 3× boost it would not
+            // as if it were in OH. A slow MH inherits a 3x boost it would not
             // get in OH, so reusing mainHandScore would falsely favour the swap.
             float oldMHasOHScore = mainHandItem
-                ? calculator.CalculateItem(mainHandItem->GetTemplate()->ItemId, 0, EQUIPMENT_SLOT_OFFHAND)
+                ? calculator.CalculateItem(mainHandItem->GetTemplate()->ItemId, mainHandItem->GetItemRandomPropertyId(), EQUIPMENT_SLOT_OFFHAND)
                 : 0.0f;
 
             // Determine where this weapon can go
@@ -195,7 +198,7 @@ void EquipAction::EquipItem(Item* item)
             bool mainHandCanGoOff = false;
             if (mainHandItem)
             {
-                const ItemTemplate* mhProto = mainHandItem->GetTemplate();
+                ItemTemplate const* mhProto = mainHandItem->GetTemplate();
                 bool mhIsValidTG = false;
                 if (canTitanGrip && mhProto->InventoryType == INVTYPE_2HWEAPON)
                 {
@@ -235,7 +238,7 @@ void EquipAction::EquipItem(Item* item)
                 // Try moving old main hand weapon to offhand if beneficial
                 if (mainHandItem && mainHandCanGoOff && (!offHandItem || oldMHasOHScore > offHandScore))
                 {
-                    const ItemTemplate* oldMHProto = mainHandItem->GetTemplate();
+                    ItemTemplate const* oldMHProto = mainHandItem->GetTemplate();
 
                     WorldPacket offhandPacket(CMSG_AUTOEQUIP_ITEM_SLOT, 2);
                     ObjectGuid oldMHGuid = mainHandItem->GetGUID();
@@ -427,7 +430,7 @@ ItemIds EquipAction::SelectInventoryItemsToEquip()
 
 bool EquipUpgradesPacketAction::Execute(Event event)
 {
-    if (!sPlayerbotAIConfig.autoEquipUpgradeLoot && !sRandomPlayerbotMgr.IsRandomBot(bot))
+    if (!sPlayerbotAIConfig.AutoEquipUpgradeLoot && !sRandomPlayerbotMgr.IsRandomBot(bot))
         return false;
     std::string const source = event.GetSource();
     if (source == "trade status")
