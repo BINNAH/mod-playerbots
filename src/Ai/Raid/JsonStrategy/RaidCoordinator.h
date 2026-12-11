@@ -86,6 +86,7 @@ public:
     bool TryClaimSlot(std::string const& slotKey, ObjectGuid botGuid,
                       uint32 ttlMs, uint32 maxHolders,
                       std::string const& botName, std::string const& detail = "");
+    bool IsSlotAvailable(std::string const& slotKey, ObjectGuid botGuid, uint32 maxHolders = 1) const;
     bool IsSlotHeldBy(std::string const& slotKey, ObjectGuid botGuid) const;
     void ReleaseSlot(std::string const& slotKey, ObjectGuid botGuid);
 
@@ -96,6 +97,12 @@ public:
     // Telemetry access (populated when RaidJsonMode telemetry is enabled).
     std::vector<RaidCoordinatorEvent> const& Events() const { return _events; }
     void ClearEvents() { _events.clear(); }
+
+    void RecordActionOutcome(std::string const& actionKey, std::string const& outcome);
+    std::unordered_map<std::string, std::unordered_map<std::string, uint32>> const& ActionOutcomes() const
+    {
+        return _actionOutcomes;
+    }
 
 private:
     struct PreCastClock
@@ -144,6 +151,7 @@ private:
     std::unordered_map<std::string, uint32> _calloutLastMs;
 
     std::vector<RaidCoordinatorEvent> _events;
+    std::unordered_map<std::string, std::unordered_map<std::string, uint32>> _actionOutcomes;
 };
 
 class RaidCoordinatorMgr

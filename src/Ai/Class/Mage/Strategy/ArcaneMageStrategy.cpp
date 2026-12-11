@@ -14,6 +14,7 @@ public:
     ArcaneMageStrategyActionNodeFactory()
     {
         creators["arcane blast"] = &arcane_blast;
+        creators["arcane missiles"] = &arcane_missiles;
     }
 
 private:
@@ -22,6 +23,15 @@ private:
     static ActionNode* arcane_blast([[maybe_unused]] PlayerbotAI* botAI)
     {
         return new ActionNode("arcane blast",
+                              /*P*/ {},
+                              /*A*/ { NextAction("arcane barrage") },
+                              /*C*/ {});
+    }
+
+    // Arcane Barrage is the moving fallback when clearing Arcane Blast stacks.
+    static ActionNode* arcane_missiles([[maybe_unused]] PlayerbotAI* botAI)
+    {
+        return new ActionNode("arcane missiles",
                               /*P*/ {},
                               /*A*/ { NextAction("arcane barrage") },
                               /*C*/ {});
@@ -58,6 +68,16 @@ void ArcaneMageStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
             "arcane blast 4 stacks and missile barrage",
             {
                 NextAction("arcane missiles", 15.0f)
+            }
+        )
+    );
+
+    // Conserve Trigger: clear Arcane Blast stacks even without Missile Barrage proc
+    triggers.push_back(
+        new TriggerNode(
+            "arcane blast conserve clear",
+            {
+                NextAction("arcane missiles", 14.5f)
             }
         )
     );

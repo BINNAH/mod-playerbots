@@ -8,6 +8,7 @@
 #include "Corpse.h"
 #include "Event.h"
 #include "GameGraveyard.h"
+#include "JsonStrategyLoader.h"
 #include "Log.h"
 #include "NearestNpcsValue.h"
 #include "ObjectDefines.h"
@@ -111,6 +112,10 @@ bool AutoReleaseSpiritAction::isUseful()
     if (!bot->isDead() || bot->InArena())
         return false;
 
+    if (RaidJsonMode::instance().IsActive(bot->GetGUID()) ||
+        RaidJsonMode::instance().IsSuppressed(bot->GetGUID()))
+        return false;
+
     if (bot->InBattleground())
         return ShouldDelayBattlegroundRelease();
 
@@ -172,6 +177,22 @@ bool AutoReleaseSpiritAction::ShouldAutoRelease() const
 {
     if (!bot->GetGroup())
         return true;
+
+    // Never auto-release spirit inside a raid or dungeon while any group/raid member
+    // on the same map is still alive and in combat — stay on the floor for Battle Rez / Soulstone.
+    if (bot->GetMap() && (bot->GetMap()->IsRaid() || bot->GetMap()->IsDungeon()))
+    {
+        if (Group* grp = bot->GetGroup())
+        {
+            for (GroupReference* itr = grp->GetFirstMember(); itr; itr = itr->next())
+            {
+                if (Player* m = itr->GetSource())
+                    if (m != bot && m->IsInWorld() && m->IsAlive() &&
+                        m->GetMapId() == bot->GetMapId() && m->IsInCombat())
+                        return false;
+            }
+        }
+    }
 
     Player* groupLeader = botAI->GetGroupLeader();
     if (!groupLeader || groupLeader == bot)

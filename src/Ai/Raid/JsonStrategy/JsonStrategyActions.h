@@ -81,6 +81,9 @@ private:
     float _baseAngle = 0.0f;     // boss-facing modes: the bearing off orientation
     bool  _anchorRadial = false; // true = radial_out (ignore boss facing)
     bool  _onlyIfCloser = false;
+    bool  _onlyIfInFront = false;
+    float _maxDist = 0.0f;
+    uint32 _lastMoveMs = 0;
     bool  _valid = false;
 };
 

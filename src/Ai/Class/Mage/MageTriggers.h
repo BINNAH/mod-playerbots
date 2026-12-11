@@ -109,6 +109,30 @@ public:
         : TwoTriggers(botAI, "arcane blast stack", "missile barrage") {}
 };
 
+class ArcaneBlastConserveClearTrigger : public Trigger
+{
+public:
+    ArcaneBlastConserveClearTrigger(PlayerbotAI* botAI) : Trigger(botAI, "arcane blast conserve clear") {}
+
+    bool IsActive() override
+    {
+        Aura* aura = botAI->GetAura("arcane blast", bot);
+        if (!aura)
+            return false;
+        uint8 stacks = aura->GetStackAmount();
+        uint32 maxMana = bot->GetMaxPower(POWER_MANA);
+        float manaPct = maxMana > 0 ? (float(bot->GetPower(POWER_MANA)) * 100.0f / float(maxMana)) : 100.0f;
+
+        // WotLK Arcane conserve: clear at 4 stacks unless burning at >85% mana with Arcane Power,
+        // and clear at 3 stacks when below 45% mana so long raid fights never stall OOM.
+        if (stacks >= 4 && (manaPct < 85.0f || !botAI->HasAura("arcane power", bot)))
+            return true;
+        if (stacks >= 3 && manaPct < 45.0f)
+            return true;
+        return false;
+    }
+};
+
 class CombustionTrigger : public BoostTrigger
 {
 public:

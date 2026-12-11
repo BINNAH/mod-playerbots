@@ -35,14 +35,30 @@ RaidJsonMode& RaidJsonMode::instance()
 void RaidJsonMode::Set(ObjectGuid bot, bool on)
 {
     if (on)
+    {
+        _explicitOff.erase(bot);
         _bots.insert(bot);
+    }
     else
+    {
         _bots.erase(bot);
+        _explicitOff.insert(bot);
+    }
+}
+
+void RaidJsonMode::ClearOverride(ObjectGuid bot)
+{
+    _bots.erase(bot);
+    _explicitOff.erase(bot);
 }
 
 bool RaidJsonMode::IsActive(ObjectGuid bot) const
 {
-    return _bots.find(bot) != _bots.end();
+    if (_explicitOff.find(bot) != _explicitOff.end())
+        return false;
+    if (_bots.find(bot) != _bots.end())
+        return true;
+    return sConfigMgr->GetOption<bool>("RaidJson.DefaultOn", false);
 }
 
 void RaidJsonMode::SetSuppressed(ObjectGuid bot, bool on)
@@ -188,12 +204,17 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
             bool includeCast = t.value("include_cast", true);
             q += "|aura=" + aura + "|has=" + (present ? "1" : "0") + "|cast=" + (includeCast ? "1" : "0");
         }
-        // Self-aura phase gate: an aura on the BOT (e.g. "mutating injection").
+        // Self-aura phase gate: an aura on the BOT (e.g. "mutating injection" or "necrotic aura").
+        // Optional duration bounds (ms) allow exact zero-drift pre-casting right as an aura expires.
         std::string selfAura = t.value("self_aura", std::string());
         if (!selfAura.empty())
         {
             bool selfPresent = t.value("self_aura_present", true);
             q += "|self=" + selfAura + "|selfhas=" + (selfPresent ? "1" : "0");
+            if (t.contains("self_aura_remaining_below_ms"))
+                q += "|selfrembelow=" + std::to_string(t["self_aura_remaining_below_ms"].get<int>());
+            if (t.contains("self_aura_remaining_above_ms"))
+                q += "|selfremabove=" + std::to_string(t["self_aura_remaining_above_ms"].get<int>());
         }
         std::string split = t.value("split", std::string());
         if (!split.empty())
@@ -212,6 +233,16 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
         }
         if (t.contains("boss_victim"))
             q += std::string("|victim=") + (t["boss_victim"].get<bool>() ? "1" : "0");
+        if (t.contains("encounter_elapsed_below_ms"))
+            q += "|elbelow=" + std::to_string(t["encounter_elapsed_below_ms"].get<int>());
+        if (t.contains("encounter_elapsed_above_ms"))
+            q += "|elabove=" + std::to_string(t["encounter_elapsed_above_ms"].get<int>());
+        if (t.contains("mt_threat_below"))
+        {
+            char tb[32];
+            std::snprintf(tb, sizeof(tb), "|mtthreat=%.1f", t["mt_threat_below"].get<float>());
+            q += tb;
+        }
         out = "json encounter::" + q;
         return true;
     }
@@ -395,11 +426,19 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
     }
     if (shape == "target_victim")
     {
-        // role: the victim role to match (default "tank"). Fires while the bot's
-        // current target is being hit by a BOT of that role -- used in suppress to
-        // stop tanks taunting an add another tank already holds.
+        // role: the victim role to match (default "tank"). Optional bot_role gates
+        // which bot fires the trigger (e.g. bot_role="maintank" + role="dps,healer"
+        // for universal DPS-aggro emergency taunt!). Optional boss checks the active boss.
         std::string role = t.value("role", std::string("tank"));
+        std::string botRole = t.value("bot_role", std::string());
+        std::string boss = t.value("boss", std::string());
         out = "json targetvictim::role=" + role;
+        if (!botRole.empty())
+            out += "|botrole=" + botRole;
+        if (!boss.empty())
+            out += "|boss=" + boss;
+        if (t.contains("encounter_elapsed_above_ms"))
+            out += "|elabove=" + std::to_string(t["encounter_elapsed_above_ms"].get<int>());
         return true;
     }
     if (shape == "manual_engage")
@@ -612,7 +651,31 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
         std::string klass = t.value("class", std::string());
         if (!klass.empty())
             q += "|class=" + klass;
+        if (t.contains("boss_victim"))
+            q += t["boss_victim"].get<bool>() ? "|victim=1" : "|victim=0";
         out = "json addalive::" + q;
+        return true;
+    }
+    if (shape == "member_dead")
+    {
+        std::string which = t.value("which", std::string("maintank"));
+        std::string q = "which=" + which;
+        std::string role = t.value("role", std::string());
+        if (!role.empty())
+            q += "|role=" + role;
+        std::string klass = t.value("class", std::string());
+        if (!klass.empty())
+            q += "|class=" + klass;
+        std::string boss = t.value("boss", fileBoss);
+        if (!boss.empty())
+            q += "|boss=" + boss;
+        std::string bossAura = t.value("boss_aura", std::string());
+        if (!bossAura.empty())
+        {
+            bool has = t.value("aura_present", true);
+            q += "|aura=" + bossAura + "|has=" + (has ? "1" : "0");
+        }
+        out = "json memberdead::" + q;
         return true;
     }
 
@@ -624,6 +687,7 @@ void RaidJsonRuleSet::Load()
 {
     std::vector<JsonResolvedRule> rules;
     std::vector<JsonResolvedSuppress> suppress;
+    std::map<std::string, JsonBossComposition> compositions;
     std::set<std::string> bosses;
     std::vector<std::string> errors;
     uint32 fileCount = 0;
@@ -644,6 +708,7 @@ void RaidJsonRuleSet::Load()
         errors.push_back("directory not found: " + _sourceDir);
         LOG_ERROR("server.loading", "[RaidJson] directory not found: {}", _sourceDir);
         _rules = std::move(rules);
+        _compositions.clear();
         _bosses.clear();
         _errors = std::move(errors);
         _fileCount = 0;
@@ -681,8 +746,27 @@ void RaidJsonRuleSet::Load()
         }
 
         std::string fileBoss = j.value("boss", std::string());
-        if (!fileBoss.empty())
+        if (!fileBoss.empty() && fileBoss != "*")
             bosses.insert(ToLower(fileBoss));  // a `.rjson pull <boss>` target
+
+        // Optional raid composition flex block:
+        // "composition": { "tanks": 1, "healers": 5, "flex_spec": { "gheed": "unholy pve" } }
+        if (!fileBoss.empty() && fileBoss != "*" && j.contains("composition") && j["composition"].is_object())
+        {
+            auto const& compJson = j["composition"];
+            JsonBossComposition comp;
+            if (compJson.contains("tanks") && compJson["tanks"].is_number_integer())
+                comp.tanks = compJson["tanks"].get<int>();
+            if (compJson.contains("healers") && compJson["healers"].is_number_integer())
+                comp.healers = compJson["healers"].get<int>();
+            if (compJson.contains("flex_spec") && compJson["flex_spec"].is_object())
+            {
+                for (auto it = compJson["flex_spec"].begin(); it != compJson["flex_spec"].end(); ++it)
+                    if (it.value().is_string())
+                        comp.flexSpecs[ToLower(it.key())] = it.value().get<std::string>();
+            }
+            compositions[ToLower(fileBoss)] = std::move(comp);
+        }
 
         // Part A — per-file boss scope. Wrap a resolved trigger name so it only
         // fires while this file's boss is the ACTIVE encounter for the bot (see
@@ -1049,18 +1133,20 @@ void RaidJsonRuleSet::Load()
                                                      "radial_out|behind|front|left|right");
                             continue;
                         }
+                        bool onlyIfInFront = p.value("only_if_in_front", false);
                         float distance = p.value("distance", 0.0f);
-                        if (distance <= 0.0f)
+                        if (distance <= 0.0f && !onlyIfInFront)
                         {
                             errors.push_back(fname + ": position_vs_boss needs a positive params.distance");
                             continue;
                         }
                         float angleOffset = p.value("angle_offset", 0.0f);
                         bool onlyIfCloser = p.value("only_if_closer", false);
+                        float maxDist = p.value("max_dist", 0.0f);
                         std::string boss = p.value("boss", fileBoss);
-                        char buf[80];
-                        std::snprintf(buf, sizeof(buf), "|distance=%.4f|angle=%.4f|closer=%d",
-                                      distance, angleOffset, onlyIfCloser ? 1 : 0);
+                        char buf[128];
+                        std::snprintf(buf, sizeof(buf), "|distance=%.4f|angle=%.4f|closer=%d|infront=%d|maxdist=%.2f",
+                                      distance, angleOffset, onlyIfCloser ? 1 : 0, onlyIfInFront ? 1 : 0, maxDist);
                         std::string q = "anchor=" + anchor + buf;
                         if (!boss.empty())
                             q += "|boss=" + boss;
@@ -1270,6 +1356,7 @@ void RaidJsonRuleSet::Load()
 
     _rules = std::move(rules);
     _suppress = std::move(suppress);
+    _compositions = std::move(compositions);
     _bosses = std::move(bosses);
     _errors = std::move(errors);
     _fileCount = fileCount;

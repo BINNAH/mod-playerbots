@@ -22,6 +22,7 @@
 #include "GameTime.h"
 #include "GuildMgr.h"
 #include "JsonStrategyLoader.h"
+#include "RaidCoordinator.h"
 #include "LFGMgr.h"
 #include "LastMovementValue.h"
 #include "LastSpellCastValue.h"
@@ -1431,6 +1432,15 @@ void PlayerbotAI::HandleBotOutgoingPacket(WorldPacket const& packet)
             float vcos, vsin, horizontalSpeed, verticalSpeed = 0.f;
 
             p >> guid.ReadAsPacked() >> counter >> vcos >> vsin >> horizontalSpeed >> verticalSpeed;
+            // Negative horizontalSpeed (e.g. Maexxna Web Wrap pull-in) reverses the
+            // horizontal direction vector on real clients; clamping it to +0.11f instead
+            // launched bots straight up in place into mid-air/ceilings.
+            if (horizontalSpeed < 0.0f)
+            {
+                vcos = -vcos;
+                vsin = -vsin;
+                horizontalSpeed = -horizontalSpeed;
+            }
             if (horizontalSpeed <= 0.1f)
                 horizontalSpeed = 0.11f;
             verticalSpeed = -verticalSpeed;
@@ -1653,6 +1663,39 @@ void PlayerbotAI::DoNextAction(bool min)
 
     bool minimal = !this->AllowActivity();
 
+    // Global Active Tank Face-Lock: a tank in combat NEVER exposes its back (>90 deg)
+    // to the boss hitting it — whether standing still (SetFacingToObject) or strafing/
+    // backpedaling during a spline move (SetOrientation toward active boss).
+    if (!minimal && isBotAlive && bot->IsInCombat() && IsTank(bot) &&
+        !bot->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+    {
+        Unit* primaryBoss = nullptr;
+        uint32 bestHp = 0;
+        for (Unit* att : bot->getAttackers())
+        {
+            if (!att || !att->IsAlive() || att == bot || att->GetVictim() != bot)
+                continue;
+            if (bot->GetExactDist2d(att) > 25.0f)
+                continue;
+            if (!primaryBoss || att->GetMaxHealth() > bestHp)
+            {
+                primaryBoss = att;
+                bestHp = att->GetMaxHealth();
+            }
+        }
+        if (!primaryBoss)
+            primaryBoss = bot->GetVictim();
+        if (primaryBoss && primaryBoss->IsAlive())
+        {
+            if (!bot->isMoving() && !bot->HasInArc(float(M_PI) * 0.75f, primaryBoss))
+                bot->SetFacingToObject(primaryBoss);
+            else if (bot->isMoving() &&
+                     (bot->HasUnitMovementFlag(MOVEMENTFLAG_BACKWARD) || bot->GetExactDist2d(primaryBoss) <= 8.0f) &&
+                     !bot->HasInArc(float(M_PI) * 0.90f, primaryBoss))
+                bot->SetOrientation(bot->GetAngle(primaryBoss));
+        }
+    }
+
     currentEngine->DoNextAction(nullptr, 0, (minimal || min));
 
     if (minimal)
@@ -1789,10 +1832,31 @@ void PlayerbotAI::ApplyInstanceStrategies(uint32 mapId, bool tellMaster)
     // adding any C++ strategy. Cleared by `.rjson off`. See JsonStrategy/.
     if (RaidJsonMode::instance().IsActive(bot->GetGUID()))
     {
+        RaidJsonRuleSet& rs = RaidJsonRuleSet::instance();
+        if (!rs.Loaded())
+            rs.Load();
         if (!HasStrategy("json-raid", BOT_STATE_COMBAT))
             engines[BOT_STATE_COMBAT]->addStrategy("json-raid");
         if (!HasStrategy("json-raid", BOT_STATE_NON_COMBAT))
             engines[BOT_STATE_NON_COMBAT]->addStrategy("json-raid");
+        if (bot->GetMap() && bot->GetMap()->IsDungeon())
+        {
+            std::string msg = "[RaidJson] JSON raid AI active (" + std::to_string(rs.RuleCount()) +
+                              " rules from " + std::to_string(rs.FileCount()) +
+                              " files; C++ instance AI disabled).";
+            RaidCoordinatorMgr::instance().GetFor(bot).AnnounceCallout(
+                bot, "rjson_zone:" + std::to_string(mapId), msg, 60000);
+            // Auto-mark tanks in raid groups: MT = Blue Square (5), OT1 = Purple Diamond (2), OT2 = Green Triangle (3)
+            if (Group* grp = bot->GetGroup())
+            {
+                if (IsMainTank(bot))
+                    grp->SetTargetIcon(5, bot->GetGUID(), bot->GetGUID());
+                else if (IsAssistTankOfIndex(bot, 0))
+                    grp->SetTargetIcon(2, bot->GetGUID(), bot->GetGUID());
+                else if (IsAssistTankOfIndex(bot, 1))
+                    grp->SetTargetIcon(3, bot->GetGUID(), bot->GetGUID());
+            }
+        }
         if (tellMaster)
             TellMasterNoFacing("Instance AI: json-raid (data-driven); C++ instance strategy suppressed");
         return;

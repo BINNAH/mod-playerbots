@@ -36,6 +36,7 @@ public:
     static RaidJsonMode& instance();
 
     void Set(ObjectGuid bot, bool on);
+    void ClearOverride(ObjectGuid bot);
     bool IsActive(ObjectGuid bot) const;
 
     // Suppress ALL instance strategies (both C++ and json-raid) for a bot.
@@ -76,6 +77,7 @@ public:
 private:
     RaidJsonMode() = default;
     std::set<ObjectGuid> _bots;
+    std::set<ObjectGuid> _explicitOff;
     std::set<ObjectGuid> _suppressed;
     std::map<ObjectGuid, std::string> _engaged;  // bot -> pull boss name ("" = any)
     uint32 _pullEpoch = 0;
@@ -116,6 +118,14 @@ struct JsonResolvedSuppress
     uint32 minAgeMs = 0;
 };
 
+struct JsonBossComposition
+{
+    int tanks = -1;       // -1 = keep roster default
+    int healers = -1;     // -1 = keep roster default
+    // Optional per-bot or per-class spec overrides (lowercased name/class -> PremadeSpecName)
+    std::map<std::string, std::string> flexSpecs;
+};
+
 class RaidJsonRuleSet
 {
 public:
@@ -133,6 +143,12 @@ public:
 
     std::vector<JsonResolvedRule> const& Rules() const { return _rules; }
     std::vector<JsonResolvedSuppress> const& SuppressRules() const { return _suppress; }
+
+    JsonBossComposition const* GetBossComposition(std::string const& bossLower) const
+    {
+        auto it = _compositions.find(bossLower);
+        return it != _compositions.end() ? &it->second : nullptr;
+    }
 
     // The set of boss names that have a loaded strategy file (lowercased). Used by
     // `.rjson pull <boss>` to validate the requested boss and to list the choices
@@ -154,6 +170,7 @@ private:
 
     std::vector<JsonResolvedRule> _rules;
     std::vector<JsonResolvedSuppress> _suppress;
+    std::map<std::string, JsonBossComposition> _compositions;
     std::set<std::string> _bosses;  // lowercased file boss names (pull targets)
     std::string _sourceDir;
     std::string _dirOverride;

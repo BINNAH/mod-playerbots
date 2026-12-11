@@ -55,6 +55,14 @@ void RaidCoordinator::Reset(uint32 pullEpoch)
     _slots.clear();
     _calloutLastMs.clear();
     _events.clear();
+    _actionOutcomes.clear();
+}
+
+void RaidCoordinator::RecordActionOutcome(std::string const& actionKey, std::string const& outcome)
+{
+    if (!RaidJsonMode::instance().IsTelemetryEnabled())
+        return;
+    ++_actionOutcomes[actionKey][outcome];
 }
 
 uint32 RaidCoordinator::ElapsedMs() const
@@ -306,6 +314,30 @@ bool RaidCoordinator::TryClaimSlot(std::string const& slotKey, ObjectGuid botGui
     claims.push_back(SlotClaim{ botGuid, now + ttlMs });
     PushEvent("slot", slotKey, botName, detail);
     return true;
+}
+
+bool RaidCoordinator::IsSlotAvailable(std::string const& slotKey, ObjectGuid botGuid, uint32 maxHolders) const
+{
+    if (maxHolders == 0)
+        maxHolders = 1;
+    auto it = _slots.find(slotKey);
+    if (it == _slots.end())
+        return true;
+
+    uint32 now = getMSTime();
+    uint32 activeCount = 0;
+    for (SlotClaim const& c : it->second)
+    {
+        if (now >= c.expiresAtMs)
+            continue;
+        Player* p = ObjectAccessor::FindConnectedPlayer(c.holder);
+        if (!p || !p->IsAlive())
+            continue;
+        if (c.holder == botGuid)
+            return true;
+        ++activeCount;
+    }
+    return activeCount < maxHolders;
 }
 
 bool RaidCoordinator::IsSlotHeldBy(std::string const& slotKey, ObjectGuid botGuid) const

@@ -95,6 +95,7 @@ public:
         creators["json tanklowhp"] = &JsonStrategyTriggerContext::json_tanklowhp;
         creators["json raidlowhp"] = &JsonStrategyTriggerContext::json_raidlowhp;
         creators["json addalive"] = &JsonStrategyTriggerContext::json_addalive;
+        creators["json memberdead"] = &JsonStrategyTriggerContext::json_memberdead;
     }
 
 private:
@@ -113,6 +114,7 @@ private:
     static Trigger* json_tanklowhp(PlayerbotAI* ai) { return new JsonTankLowHpTrigger(ai); }
     static Trigger* json_raidlowhp(PlayerbotAI* ai) { return new JsonRaidLowHpTrigger(ai); }
     static Trigger* json_addalive(PlayerbotAI* ai) { return new JsonAddAliveTrigger(ai); }
+    static Trigger* json_memberdead(PlayerbotAI* ai) { return new JsonMemberDeadTrigger(ai); }
 };
 
 #endif

@@ -10,6 +10,7 @@
 #include <fmt/core.h>
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace Acore::ChatCommands;
@@ -32,25 +33,39 @@ static Player* MasterFromHandler(ChatHandler* handler)
     return handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
 }
 
-// Run fn on each playerbot owned by `master`. Returns how many bots were visited.
+// Run fn on each playerbot owned by `master` OR grouped in `master`'s party/raid
+// (so `.rjson on/off/status/pull` works on both alt-bots AND invited/sim bots!).
 static uint32 ForEachOwnedBot(Player* master, std::function<void(PlayerbotAI*, Player*)> const& fn)
 {
-    PlayerbotMgr* mgr = GET_PLAYERBOT_MGR(master);
-    if (!mgr)
+    if (!master)
         return 0;
 
+    std::unordered_set<ObjectGuid> visited;
     uint32 count = 0;
-    for (auto it = mgr->GetPlayerBotsBegin(); it != mgr->GetPlayerBotsEnd(); ++it)
+
+    auto visit = [&](Player* bot)
     {
-        Player* bot = it->second;
-        if (!bot)
-            continue;
+        if (!bot || bot == master || !visited.insert(bot->GetGUID()).second)
+            return;
         PlayerbotAI* ai = GET_PLAYERBOT_AI(bot);
         if (!ai)
-            continue;
+            return;
         fn(ai, bot);
         ++count;
+    };
+
+    if (PlayerbotMgr* mgr = GET_PLAYERBOT_MGR(master))
+    {
+        for (auto it = mgr->GetPlayerBotsBegin(); it != mgr->GetPlayerBotsEnd(); ++it)
+            visit(it->second);
     }
+
+    if (Group* group = master->GetGroup())
+    {
+        for (GroupReference* ref = group->GetFirstMember(); ref != nullptr; ref = ref->next())
+            visit(ref->GetSource());
+    }
+
     return count;
 }
 

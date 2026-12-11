@@ -41,12 +41,17 @@ private:
     std::string _selfAura;
     bool        _haveSelfAura = false;
     bool        _selfRequirePresent = true;
+    int32       _selfRemBelowMs = -1;
+    int32       _selfRemAboveMs = -1;
     float       _hpBelow = 100.0f;
     float       _hpAbove = 0.0f;
     bool        _checkHpBelow = false;
     bool        _checkHpAbove = false;
     bool        _checkBossVictim = false;
     bool        _requireBossVictim = false;
+    int32       _elapsedBelowMs = -1;
+    int32       _elapsedAboveMs = -1;
+    float       _mtThreatBelow = -1.0f;
 };
 
 // Shape "adds_near": fires while at least `count` living creatures matching `add`
@@ -121,7 +126,8 @@ private:
     float _margin = 0.0f;
 };
 
-// Shape "target_victim": fires while the bot's current target is already tanked by a bot of `role`.
+// Shape "target_victim": fires while the bot's current target (or active `boss`)
+// is targeting a raid member of `role`, optionally gated on this bot's own `bot_role`.
 class JsonTargetVictimTrigger : public Trigger, public Qualified
 {
 public:
@@ -133,6 +139,9 @@ public:
 
 private:
     std::string _role;
+    std::string _botRole;
+    std::string _boss;
+    int32       _elapsedAboveMs = -1;
 };
 
 // Shape "manual_engage": fires while `.rjson pull` is active, optionally gated by role, split, add, range.
@@ -313,6 +322,28 @@ private:
     uint32      _minCount = 1;
     float       _maxDistToBoss = 0.0f;
     bool        _threatDetect = false;
+    int         _victimFilter = -1; // -1 = any, 0 = not boss victim, 1 = is boss victim
+};
+
+// Shape "member_dead": fires while a matching raid member (maintank, any_tank, healer, any)
+// is dead (not alive). Useful for Off-Tank emergency boss pickup and Druid Battle Rez (Rebirth).
+// Qualifier: "which=<maintank|any_tank|healer|any>|role=<csv>|class=<csv>|boss=<name>|aura=<name>|has=<0|1>".
+class JsonMemberDeadTrigger : public Trigger, public Qualified
+{
+public:
+    JsonMemberDeadTrigger(PlayerbotAI* ai) : Trigger(ai, "json memberdead") {}
+
+    void Qualify(std::string const qual) override;
+    bool IsActive() override;
+    std::string const getName() override { return "json memberdead::" + qualifier; }
+
+private:
+    std::string _which;
+    std::string _role;
+    std::string _klass;
+    std::string _boss;
+    std::string _bossAura;
+    bool        _auraPresent = true;
 };
 
 // Internal scope wrapper (NOT authored directly — the loader wraps every rule's

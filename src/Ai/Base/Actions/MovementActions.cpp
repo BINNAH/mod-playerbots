@@ -167,7 +167,8 @@ bool MovementAction::MoveToLOS(WorldObject* target, bool ranged)
 }
 
 bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle*/, bool /*react*/, bool normal_only,
-                            bool exact_waypoint, MovementPriority priority, bool lessDelay, bool backwards)
+                            bool exact_waypoint, MovementPriority priority, bool lessDelay, bool backwards,
+                            bool noBackpedal)
 {
     UpdateMovementState();
     if (!IsMovingAllowed())
@@ -178,9 +179,10 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
     // keeps its target in the front arc for the whole path -- running in facing
     // the boss, then spinning to backpedal the instant he would fall behind
     // (e.g. a path that runs through the boss to a spot on his far side). See
-    // ShouldTankBackpedalTo. Computed before the throttles below because a
-    // mid-path flip needs to re-issue to the same destination.
-    backwards = backwards || ShouldTankBackpedalTo(x, y, z);
+    // ShouldTankBackpedalTo. Skipped for continuous sprint-kites (noBackpedal=true,
+    // e.g. Anub'Rekhan Locust Swarm) where 55% backpedal speed is slower than the boss!
+    if (!noBackpedal)
+        backwards = backwards || ShouldTankBackpedalTo(x, y, z);
 
     // A facing flip re-issues the move to the same spot, so it must punch
     // through the duplicate / last-move throttles (which exist to suppress
@@ -1880,7 +1882,25 @@ bool MovementAction::ShouldTankBackpedalTo(float x, float y, float z)
     if (bot->GetVehicle())
         return false;
 
-    Unit* target = AI_VALUE(Unit*, "current target");
+    // Prioritize the highest-HP hostile attacker currently hitting this tank
+    // (e.g., the raid boss!) so targeting an add/spore NEVER turns the tank's
+    // back to the boss. Fall back to current target / victim.
+    Unit* target = nullptr;
+    uint32 bestHp = 0;
+    for (Unit* att : bot->getAttackers())
+    {
+        if (!att || !att->IsAlive() || att == bot || att->GetVictim() != bot)
+            continue;
+        if (bot->GetExactDist2d(att) > 35.0f)
+            continue;
+        if (!target || att->GetMaxHealth() > bestHp)
+        {
+            target = att;
+            bestHp = att->GetMaxHealth();
+        }
+    }
+    if (!target)
+        target = AI_VALUE(Unit*, "current target");
     if (!target)
         target = bot->GetVictim();
     if (!target || target == bot)
@@ -1890,16 +1910,10 @@ bool MovementAction::ShouldTankBackpedalTo(float x, float y, float z)
     if (bot->GetExactDist2d(x, y) > TANK_BACKPEDAL_MAX_DIST)
         return false;
 
-    // Per-tick decision from the LIVE position: is the target in the front
-    // hemisphere of our heading toward the destination? MoveTo re-evaluates this
-    // every tick and re-issues the spline when it flips (ShouldReissueForFacing),
-    // so the tank runs in facing the boss and then spins to backpedal the instant
-    // he would fall behind -- e.g. a path that runs through the boss to a spot on
-    // his far side. Forward keeps the target in front while heading toward it;
-    // backpedal keeps him in front while heading away.
-    //
-    //   heading = bot -> destination,  toTarget = bot -> target
-    //   cos(angle) = (heading . toTarget) / (|heading| |toTarget|)
+    // Per-tick decision from the LIVE position: keep the boss strictly inside
+    // our front 180-deg hemisphere (HasInArc(M_PI) fails past 90 deg = 0% dodge/
+    // parry/block!). Flip to backpedal at >= ~85 deg (cos < 0.08) BEFORE the
+    // boss ever crosses 90 deg, and stay backpedaling until clearly ahead (< ~70 deg).
     float headingX = x - bot->GetPositionX();
     float headingY = y - bot->GetPositionY();
     float toTargetX = target->GetPositionX() - bot->GetPositionX();
@@ -1912,14 +1926,11 @@ bool MovementAction::ShouldTankBackpedalTo(float x, float y, float z)
 
     float cosAngle = (headingX * toTargetX + headingY * toTargetY) / (headingLen * toTargetLen);
 
-    // Hysteresis around 90 deg (cos 0) so we don't chatter splines at the
-    // boundary: only switch to backpedal once the target is clearly behind the
-    // heading (> ~100 deg), and back to forward once clearly ahead (< ~80 deg).
-    constexpr float kCosClearlyAhead = 0.17f;    // ~80 deg
-    constexpr float kCosClearlyBehind = -0.17f;  // ~100 deg
+    constexpr float kCosClearlyAhead = 0.05f;    // ~87 deg
+    constexpr float kCosClearlyBehind = -0.02f;  // ~91 deg (tight around 90-deg hemisphere!)
     if (bot->HasUnitMovementFlag(MOVEMENTFLAG_BACKWARD))
-        return cosAngle < kCosClearlyAhead;  // keep backpedaling until clearly ahead
-    return cosAngle < kCosClearlyBehind;     // stay forward until clearly behind
+        return cosAngle < kCosClearlyAhead;
+    return cosAngle < kCosClearlyBehind;
 }
 
 bool MovementAction::ShouldReissueForFacing(bool wantBackwards)
