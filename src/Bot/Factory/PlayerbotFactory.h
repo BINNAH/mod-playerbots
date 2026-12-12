@@ -77,7 +77,8 @@ public:
                                              Trainer::Spell const* trainerSpell);
     void InitClassSpells();
     void InitSpecialSpells();
-    void InitEquipment(bool incremental, bool second_chance = false);
+    void InitEquipment(bool incremental, bool second_chance = false, uint32 starterSlots = 0);
+    static uint8 GetPreferredArmorType(uint8 cls);
     void InitPet();
     void InitAmmo();
     static uint32 CalcMixedGearScore(uint32 gs, uint32 quality);
@@ -93,7 +94,7 @@ public:
     void InitFood();
     void InitMounts();
     void InitBags(bool destroyOld = true);
-    void ApplyEnchantAndGemsNew(bool destroyOld = true);
+    void ApplyEnchantAndGemsNew(bool destroyOld = true, uint32 onlySlots = 0);
     void InitInstanceQuests();
     void UnbindInstance();
     void InitKeyring();
@@ -204,7 +205,6 @@ private:
     bool CanEquipArmor(ItemTemplate const* proto);
     bool CanEquipWeapon(ItemTemplate const* proto);
     static void BuildCcBreakTrinketCache();
-    uint8 GetPreferredArmorType(uint8 cls);
     void EnchantItem(Item* item);
     void AddItemStats(uint32 mod, uint8& sp, uint8& ap, uint8& tank);
     bool CheckItemStats(uint8 sp, uint8 ap, uint8 tank);

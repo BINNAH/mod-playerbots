@@ -8,6 +8,7 @@
 #include "CellImpl.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
+#include "GroupControl.h"
 #include "Playerbots.h"
 #include "ReputationMgr.h"
 #include "ServerFacade.h"
@@ -162,7 +163,7 @@ bool AttackersValue::IsPossibleTarget(Unit* attacker, Player* bot, float /*range
         return false;
 
     // Relationship checks
-    if (attacker->IsFriendlyTo(bot))
+    if (attacker->IsFriendlyTo(bot) || GroupControl::IsControlledTeammate(bot, attacker))
         return false;
 
     // Critter exception

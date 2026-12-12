@@ -14,6 +14,7 @@
 #include "ItemUsageValue.h"
 #include "ItemVisitors.h"
 #include "Playerbots.h"
+#include "SpecGear.h"
 
 class SellItemsVisitor : public IterateItemsVisitor
 {
@@ -174,7 +175,7 @@ uint32 SellAction::GetQuestItemRequirement(uint32 itemId)
 
 void SellAction::Sell(Item* item, bool force)
 {
-    if (!item)
+    if (!item || (!force && SpecGear::Reserved(bot, item)))
         return;
 
     std::ostringstream out;

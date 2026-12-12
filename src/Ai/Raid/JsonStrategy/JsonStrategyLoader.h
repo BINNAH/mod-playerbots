@@ -131,6 +131,13 @@ class RaidJsonRuleSet
 public:
     static RaidJsonRuleSet& instance();
 
+    // One simulator per world. Its roster uses a separate snapshot so a pull
+    // never narrows the live rules or changes the live strategy directory.
+    static RaidJsonRuleSet& Simulation();
+    static RaidJsonRuleSet& ForBot(ObjectGuid guid);
+    void LoadSimulation(std::vector<ObjectGuid> const& roster, std::string const& dir, std::string const& boss);
+    void ClearSimulation() { _simBots.clear(); }
+
     // Re-read every *.json under the resolved directory and rebuild the rule
     // set. Always replaces the previous set wholesale (even on partial errors,
     // valid files still load). Safe to call repeatedly (live reload).
@@ -166,8 +173,10 @@ public:
 private:
     RaidJsonRuleSet() = default;
 
+    void LoadRules(std::string const& bossFilter);
     std::string ResolveDir() const;
 
+    std::set<ObjectGuid> _simBots;
     std::vector<JsonResolvedRule> _rules;
     std::vector<JsonResolvedSuppress> _suppress;
     std::map<std::string, JsonBossComposition> _compositions;

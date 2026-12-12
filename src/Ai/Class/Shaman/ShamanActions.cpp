@@ -10,10 +10,55 @@
 #include "CellImpl.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
+#include "GroupControl.h"
+#include "JsonStrategyLoader.h"
 #include "PlayerbotAI.h"
 #include "Playerbots.h"
+#include "RaidCoordinator.h"
+#include "TotemPackets.h"
 #include "TotemsShamanStrategy.h"
+#include <algorithm>
 #include <list>
+
+namespace
+{
+// Magma pulses in an 8-yard circle. Before a drop, allow for the offset from the shaman.
+constexpr float MagmaRadius = 8.0f;
+constexpr float TotemOffset = 2.0f;
+
+bool IsMagmaTotem(uint32 spellId)
+{
+    return std::find(std::begin(MAGMA_TOTEM), std::end(MAGMA_TOTEM), spellId) != std::end(MAGMA_TOTEM);
+}
+}  // namespace
+
+void GroupControl::CheckFireTotem(Player* bot)
+{
+    ObjectGuid const guid = bot->m_SummonSlot[SUMMON_SLOT_TOTEM_FIRE];
+    if (!guid)
+        return;
+
+    Creature* totem = bot->GetMap()->GetCreature(guid);
+    if (!totem || !totem->IsTotem() || !IsMagmaTotem(totem->GetUInt32Value(UNIT_CREATED_BY_SPELL)) ||
+        !AtRisk(bot, *totem, MagmaRadius))
+        return;
+
+    WorldPackets::Totem::TotemDestroyed dismiss{WorldPacket(CMSG_TOTEM_DESTROYED)};
+    dismiss.Slot = 0;  // The client numbers the fire slot first.
+    bot->GetSession()->HandleTotemDestroyed(dismiss);
+    if (!bot->m_SummonSlot[SUMMON_SLOT_TOTEM_FIRE] && RaidJsonMode::instance().IsTelemetryEnabled())
+        RaidCoordinatorMgr::instance().GetFor(bot).RecordActionOutcome("protect_cc:Magma Totem", "dismissed");
+}
+
+bool CastCallOfTheElementsAction::isUseful()
+{
+    if (!CastSpellAction::isUseful())
+        return false;
+
+    ActionButton const* fire = bot->GetActionButton(TOTEM_BAR_SLOT_FIRE);
+    return !fire || fire->GetType() != ACTION_BUTTON_SPELL || !IsMagmaTotem(fire->GetAction()) ||
+           !GroupControl::AtRisk(bot, *bot, MagmaRadius + TotemOffset);
+}
 
 bool CastTotemAction::isUseful()
 {
@@ -22,12 +67,13 @@ bool CastTotemAction::isUseful()
         && !botAI->HasAura(buff, bot);
 }
 
-bool CastMagmaTotemAction::isUseful() {
+bool CastMagmaTotemAction::isUseful()
+{
     Unit* target = AI_VALUE(Unit*, "current target");
     if (!target || !bot->IsWithinMeleeRange(target))
         return false;
 
-    return CastTotemAction::isUseful() && !AI_VALUE2(bool, "has totem", name);
+    return CastTotemAction::isUseful() && !GroupControl::AtRisk(bot, *bot, MagmaRadius + TotemOffset);
 }
 
 bool CastFireNovaAction::isUseful() {

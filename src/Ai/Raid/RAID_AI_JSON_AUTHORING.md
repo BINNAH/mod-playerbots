@@ -338,6 +338,13 @@ it walks the bot **toward the live add's Unit**, which paths up the ramp on its 
 below). The `attack` then fires on arrival. So the modern Thaddius pull is fully
 autonomous (no human leading); see `thaddius.json`.
 
+**Choose who starts combat.** Set `"wait_for_combat": true` on a
+`move_to_target` action to pause outside the creature's aggro radius.
+Use an arrival `distance` inside that radius. The bot resumes when its
+target enters combat. Leave the option off for the puller (the default).
+For linked enemies, even the second tank can wait for the first tank's
+pull. For example, engaging Stalagg also puts Feugen in combat.
+
 **`range` (legacy / assignment gate).** An earlier workaround for the climb gated
 the engage on proximity so a bot stayed silent and just **followed you up the ramp**
 until you led it within `range` of its `add`. `move_to_target` supersedes that for
@@ -365,14 +372,14 @@ Level-1 nearest-pet positioning), which retarget it.
 
 | Shape             | Class                       | `params`                                  | Behavior |
 |-------------------|-----------------------------|-------------------------------------------|----------|
-| `orbit_point`     | `JsonOrbitPointAction`      | `x, y, radius, segments, clockwise`, `[interval]` | Walk the ring around (x,y). Default = a continuous orbit/kite. Optional **`interval`** (ms) makes it **stepped**: the bot parks on the current waypoint and advances one slot only every `interval` ms — a cadence-paced kite that holds threat between drags (e.g. Grobbulus's ~15s-per-Poison-Cloud rotation). `0`/absent = continuous (back-compat). |
+| `orbit_point` | `JsonOrbitPointAction` | `x, y, radius, segments, clockwise`, optional `interval` or `kite` | Circle a fixed center. Set `interval` in ms to pause between steps, or set `kite` to steer around moving enemies. Omit both for a continuous fixed orbit. |
 | `stack_point`     | `JsonStackPointAction`      | `x, y, radius`, `hold` (bool), `z` (optional) | Move to (x,y) and stay within `radius` (tight raid stack). **`hold:true`** = once parked, *own the tick* (stand still) instead of yielding — stops a bot parked **off** the boss with no current job (e.g. a Gluth off-tank between chow waves) from falling through to generic combat and running at the boss. **`z`** = an explicit anchor height for an **elevated** spot (Thaddius add platforms): moves in 3D so the bot climbs instead of yielding on the floor below. Omit both for a plain ground stack. |
 | `spread`          | `JsonSpreadAction`          | `radius`, `min_interval` (ms, default 3000) | Move away from the nearest **other ranged/healer** within `radius`. Ignores the melee/tank stack and repositions at most once per `min_interval` so casters aren't interrupted. Yields when clear. |
 | `attack`          | `JsonAttackAction`          | `targets` (name/entry, string or array), `boss` (fallback, default file `boss`), `detect` (`threat`\|`nearest`), `select` (`lowest_hp`\|`nearest`), `sticky` (bool, default true), `max_hp_pct`, `max_range` | Pick one creature to attack — the lowest-HP / nearest match from `targets`, falling back to `boss` when none are alive. **`detect`** = `threat` scans the attacker/threat list (default); `nearest` scans nearby NPCs so **off-threat** objects are visible (Web Wrap cocoons, un-aggroed adds). **`select`** = `lowest_hp` (default when `detect:threat`) is "kill adds first"; `nearest` (default when `detect:nearest`) is closest-first. **`max_hp_pct`** / **`max_range`** (both default `0` = off) filter the candidate set to adds at/below that HP% and/or within that many yards — so `{targets:"zombie chow", max_hp_pct:10, max_range:35}` self-gates to the Decimate burn (chow are only candidates while at 5%, else it falls back to `boss`), no separate phase trigger needed. **`sticky`** (default `true`) keeps the bot on its current match until it dies — no cast-cancel thrash when two candidates' "best" flips tick-to-tick. **`sticky:false`** re-picks the best every tick: use it with `select:nearest` so a tank yanked to the other add by **Magnetic Pull** swaps to the now-nearest add instead of running back to its original target (Thaddius). Matches by name **or** entry id; yields when already on target. To just focus one creature (e.g. the boss), name it in `targets`. Merges the former `attack_target`, `attack_priority` (`threat`+`lowest_hp`) and `attack_nearest` (`nearest`+`nearest`). |
 | `move_to_target`  | `JsonMoveToTargetAction`    | `target` (name/entry, string or array), `detect` (`nearest`\|`threat`, default **`nearest`**), `distance` (yd, yield threshold, default 0), `boss` (fallback, default file `boss`), `then` (swap-recovery set, string or array) | Path to a live named creature's **actual position** (the nearest match) via an **exact-waypoint** `MoveTo` — the generic "run to the add / boss" primitive, and the only reliable **elevated-platform climb**. The trap it sidesteps: a normal `MoveTo` to any `(x,y,z)` (fixed point *or* a live unit) routes through `SearchForBestPath`, which **discards your Z** and re-snaps the destination to the **shortest-path** surface — from the floor that's the hazard *under* the platform, so bots walk across it to the spot below the target and never climb (the Thaddius pull bug; confirmed in-game — bots stuck at z≈292 while the add sat at z≈312, then dragged it down once aggroed). `move_to_target` passes `exact_waypoint=true`, keeping the target's literal Z, so recast routes **up the ramp** to the platform poly (still a real navmesh path). `detect` defaults to **`nearest`** (a proximity scan) — unlike `attack` — because the use case is reaching something the bot doesn't threaten yet (the `.rjson pull`). **Reached-latch:** it *holds* the tick while climbing (so nothing drags it off the ramp), and the instant it gets within `distance` it **latches and yields every tick thereafter** — handing positioning to the in-combat AI even as the add moves (a healer's add walking, a tank thrown by Magnetic Pull). It re-arms only when the bot is **out of combat AND far** from the target (a wipe / fresh pull), so the latch survives the whole engagement. Latching on *reached* (not "in combat") matters: a bot flagged in combat early while still climbing keeps climbing instead of stalling. Emits a throttled `[RaidJson][move_to_target]` debug line per bot in `Playerbots.log` (`reached=1` = handed off; watch the bot's Z **rise toward the target's** during the climb). **`boss` fallback hazard:** when no named target is alive it falls back to `boss` (default = the **file boss**), and since the rule's trigger can stay active into later phases (e.g. `manual_engage` runs the whole encounter), that fallback makes the pull keep walking bots toward the *boss* after the add dies — on Thaddius this fought the polarity `stack_point` at equal relevance and produced a "run back and forth, can't hold the charge spot" bug. For a pure pull-to-add rule that should go **inert** once its add dies, set **`"boss": ""`** to disable the fallback (no target ⇒ yields). **`then` (Magnetic-Pull swap recovery):** the permanent in-combat latch is wrong for a tank that gets *flung off its platform* by a swap — the in-combat C++ `MoveTo` can't climb back, so it's stranded out of taunt range (Thaddius: seen at z≈338 above Stalagg) and its add runs loose. Set `then` to the add set the tank may be thrown across (e.g. `["stalagg","feugen"]`): after the **first** reach the rule re-paths to the **nearest** of `then` (the add it landed on, not its original), and the latch **re-arms in combat** when the bot is flung **> distance+40** away so it re-climbs via exact-waypoint, reaches, and hands back. The named `target` still drives the *first* climb so the initial role split holds; both reset on a real wipe (out of combat + far). Omit `then` (default) for healers/ranged/melee that never get pulled — they keep the permanent latch. |
 | `tank_adds`       | `JsonTankAddsAction`        | `add`, `boss` (default file `boss`)       | Off-tank (assist-tank #0) gathers every living add named `add` and drags it onto the main tank / boss. attack → taunt → reposition. |
 | `tank_swap`       | `JsonTankSwapAction`        | `aura` (debuff name), `stacks` (default 1), `boss` (default file `boss`), `detect` (`threat`\|`nearest`), `watch` (`victim`\|`maintank`) | **A16 stacking-debuff tank rotation** — a self-contained 2-tank swap. Wire it on **both** swap tanks (e.g. `maintank` and `offtank1`). For each: **if I'm the active tank** (the boss is on me) it holds the boss and *yields to my own rotation* so I tank + go ham; **if I'm the off tank** it **stands ready and does NOT attack the boss** (owns the tick, so no premature pull-aggro) until the watched tank carries `stacks`+ of `aura` (Mortal Wound, Crunch Armor, Gormok Impale, …), then it taunts and takes over. Taunt is `DoSpecificAction("taunt spell")` which **force-runs** the class taunt regardless of relevance, so a `suppress` of `"taunt spell"` (to stop a relieved tank auto-taunting back) doesn't block the swap. **`watch`** = `victim` (default): gate on the boss's **current victim** → symmetric ping-pong, each tank takes over when the other hits the cap (Gluth Mortal Wound, Kologarn, Festergut, AQ40). `maintank`: gate on the designated **main tank**, and only the **primary relief tank (assist #0)** acts, so one off-tank covers while the MT detoxes and the rest keep their own job. `detect:nearest` lets a swap tank that isn't currently on the boss still locate him. |
-| `snare_area`      | `JsonSnareAreaAction`       | `spells` (array, ordered), `add` (name/entry), `target` (`self`\|`nearest`\|`leak`), `range`, `boss` (for `leak`) | Cast a control / AoE-threat spell on the adds while a **lower-priority** movement shape (`orbit_point` / `stack_point`) holds the path. Tries each spell in `spells` the bot **knows and has off cooldown**, in order, firing the first that lands — so one rule can list every class's option and each bot fires its own (the Four Horsemen "opening defensive" idiom; generic form of the C++ `CastZombieThreat`). **`target`** = `self` (cast on the bot for self/ground-centered AoE — Frost Nova, Consecration, D&D; requires ≥1 matching add within `range` so a cooldown isn't wasted), `nearest` (the nearest matching add within `range` of the bot), or `leak` (the add **nearest the boss** — the one about to reach it — within `range` of the boss). **Yields** when no add qualifies / nothing is castable, so it layers cleanly over the movement underneath. The Blink/Disengage escape is just this shape: `{spells:["Blink","Disengage"], target:"self"}` under an `adds_near {range:6, count:1}`. |
+| `snare_area` | `JsonSnareAreaAction` | `spells` (ordered array), `add` (name or entry), `target`, `range`, `boss`, `min_hp_pct`, `max_hp_pct` | Try the first castable spell, yielding to movement when none is available. Use `self` for a trap or nova when an add is nearby, `nearest` for the closest add, or `cluster` for the add with the most neighbors within 10 yards. These measure range from the bot. See [Kiting a pack](#kiting-a-pack) for `leak` and `loose`. |
 | `position_vs_boss`| `JsonPositionVsBossAction`  | `anchor` (`radial_out`\|`behind`\|`front`\|`left`\|`right`), `distance`, `angle_offset`, `only_if_closer`, `boss` | Move to a single spot defined **relative to the boss** (A3/A4). `radial_out` = straight out along the boss→bot bearing (back off wherever you stand); the facing modes = a bearing off the boss's **orientation** (`behind`=+π, `front`=0, `left`=+π/2, `right`=−π/2) plus `angle_offset` (extra radians). `only_if_closer:true` yields once already ≥ `distance` away (a "maintain range" check). Generic form of Grobbulus's move-away (`radial_out`+`only_if_closer`) and go-behind (`behind`+`angle_offset`); also Onyxia move-to-side, Yogg face-away, etc. |
 | `timed_safe_zone` | `JsonTimedSafeZoneAction`   | `zones` (array of `[x,y]`), `pattern` (array of zone indices), `z`, `first_at` (ms), `interval` (ms), `hold` (bool), `cast_while_moving` (bool), `tolerance` (default 5.0) | **A6 eruption dance** as data. The room has fixed safe `zones`; on a deterministic clock one zone after another is the only safe spot. Predicts the current safe zone (`pattern[k]` where `k` counts eruptions from `first_at`/`interval`) and stands on it. The generic form of `HeiganDanceAction`. `hold:true` = own the tick even when parked (tight cadence, no casting); `hold:false` = yield once parked so rotations run between eruptions. `cast_while_moving:true` = while **en route**, yield the tick so the bot's rotation fires INSTANTS as it relocates (the engine refuses cast-time spells while moving, so only instants come out) — **requires a `suppress` rule** (below) zeroing the movement-hijackers, else they grab the yielded tick. Per-bot clock auto-anchors on first run and re-anchors after a long idle gap (the rule going dormant across the *other* phase), so gate each phase with its own rule + cadence. |
 
@@ -404,6 +411,176 @@ Level-1 nearest-pet positioning), which retarget it.
 > re-exposes the hijackers — so pair it with a `suppress` rule (below).
 
 ---
+
+## Kiting a pack
+
+Use a fixed center in an open, level area that healers can cover. With
+`kite` set, each movement decision compares five destinations on the next arc
+and estimates the closest approach of each engaged, matching creature for up to
+1.5 seconds. A creature chasing the bot counts twice as much as one crossing
+its path. The regular pathfinder handles the selected move.
+
+```json
+{
+  "trigger": { "shape": "adds_near", "role": "offtank", "add": "zombie chow", "range": 38 },
+  "actions": [{
+    "shape": "orbit_point", "priority": 6.4,
+    "params": { "x": 3292, "y": -3154, "radius": 16.5, "kite": "zombie chow" }
+  }]
+}
+```
+
+- `kite` accepts a creature name, entry ID, or array. Use `aggro_by` as
+  the trigger to start only when a mob targets the bot.
+- `clearance` defaults to 8 yards. The bot also considers melee reach and
+  movement leeway. This is a preference. Faster pursuers still need slows.
+- `max_deviation` limits the inward or outward shift of the destination in
+  yards. It defaults to 30% of the radius, capped at 5 yards. Allow extra room
+  for corners and terrain. Adaptive movement computes the arc from run speed
+  and ignores `segments`. It cannot be combined with a positive `interval`.
+- Keep instant slows and taunts above the movement priority. The movement
+  action never casts or changes its target.
+- In Raid Lab, `action_outcomes["orbit_point:kite"]` counts route choices.
+  `rsim.py diag REPORT --window 12:90` shows tank stacks and sampled
+  melee contact. Each observed add contributes once per sample. The replay's
+  `speed` is the current walk or run speed setting, including slows.
+
+### Picking up fresh spawns
+
+For a gate team, use `snare_area` with `"target": "incoming"`. It checks
+distance from the **bot** and chooses the nearest matching add that has no
+victim or is targeting the boss. A one-second reservation per creature lets
+another puller pick a different add while a projectile travels. Failed casts
+release the reservation immediately. The boss must be visible.
+
+Use a higher-priority `aggro_by` rule to return to the kite route once the
+add turns, then a lower-priority `stack_point` to return to the assigned
+gate. Keep the gate in casting range of the boss so pullers can deal damage
+between waves. `action_outcomes["snare_area:incoming"]` counts successful
+cast requests by puller. Check actual pursuit in the spatial samples.
+
+```json
+{
+  "shape": "snare_area", "priority": 8,
+  "params": {
+    "add": "zombie chow", "target": "incoming", "boss": "gluth",
+    "spells": ["Ice Lance", "Fire Blast"], "range": 31, "min_hp_pct": 15
+  }
+}
+```
+
+### Supporting a moving pack
+
+`support_kite` follows the densest cluster of matching enemies chasing
+other tanks in the same raid. Bots without the named spell skip this job.
+Use an instant self-centered slow. The bot leads the cluster slightly,
+casts within `radius` yards and waits at least `interval` milliseconds
+between successful casts. It tries the optional self-cast `recover` spell
+when low on power, then yields to lower-priority actions if recovery fails.
+Provide a boss damage fallback for rage. The action never selects an add
+for melee. Raise the priority of a separate burn rule for weakened adds.
+
+```json
+{
+  "shape": "support_kite", "priority": 6.9,
+  "params": {
+    "add": "zombie chow", "spell": "piercing howl", "recover": "bloodrage",
+    "radius": 9.5, "interval": 5000, "min_hp_pct": 15
+  }
+}
+```
+
+Raid Lab tracks casts, follow moves, recovery casts and low-power decisions
+in `action_outcomes["support_kite:<spell>"]`. Full-pull `rsim.py diag` also
+reports `add_boss_contacts`. Damage events, unique attackers, and the times
+at which bosses killed adds are separate measures. Check all three, since
+a boss can consume an add before the add deals damage.
+
+### Picking up strays
+
+Give an interceptor a higher priority than movement. Both `snare_area`
+interception modes measure range from the boss and try closer adds first
+within each group. They start with unclaimed adds and adds targeting the
+boss, then try adds on other players or pets. An out-of-range target does
+not block the next candidate.
+
+- Use `"target": "loose"` to save taunts when all remaining adds target the
+  caster or a tank. Area effects can still hit other mobs.
+- Use `"target": "leak"` to allow casts on those held adds as a last resort,
+  for example to refresh slows. Both modes require a visible boss.
+- Raid Lab reports successful casts by the victim at selection time in
+  `action_outcomes` under `snare_area:loose` and `snare_area:leak`.
+
+```json
+{
+  "shape": "snare_area", "priority": 6.7,
+  "params": {
+    "spells": ["Growl", "Faerie Fire (Feral)"], "add": "zombie chow",
+    "target": "loose", "boss": "gluth", "range": 75, "min_hp_pct": 15
+  }
+}
+```
+
+## Mind-controlled teammates
+
+Use `cast_on_unit` with `target: "controlled_teammate"` for non-damaging crowd control.
+It finds the closest living, charmed group member in sight within `max_range`, skipping
+players who are already incapacitated or reserved. An optional `target_aura` narrows
+the eligible charms. Each caster checks the range and cooldown of its own spells.
+With `claim_slot`, only a successful cast start reserves that player. The reservation
+lasts at least as long as the cast. A second mage can cover another player in the same
+subgroup. Use an aura trigger so the raid only evaluates the action when needed.
+
+```json
+{
+  "trigger": {"shape": "unit_aura", "unit": "any_raid", "aura": "chains of kel'thuzad", "role": "dps"},
+  "actions": [{
+    "shape": "cast_on_unit", "priority": 8.8,
+    "params": {
+      "target": "controlled_teammate", "spells": ["polymorph", "hex", "repentance", "blind", "hammer of justice"],
+      "max_range": 30, "move_to_range": false, "claim_slot": "charm_cc", "claim_ttl_ms": 1200
+    }
+  }]
+}
+```
+
+Shared target and spell checks protect charmed teammates from attacks, dispels that
+cannot free them, and nearby area damage. Keep ordinary dispels available for the rest
+of the raid. Existing ground damage and automatic procs may still break control.
+
+## Personal cooldowns
+
+Use `tank_low_hp` with `which: "self"` for a tank's own defenses. Use
+`"any_tank"` for an external save that can help another tank. The
+`unit_aura` trigger accepts `min_stacks` and `split`. With a class filter,
+the split counts only bots matching both role and class.
+
+To end a self-cast immunity early, `coordinated_cd` accepts
+`auto_cancel_ms` from 1 to 5000. Omit it to keep the full buff. Cancellation
+applies only to the bot's own positive, non-passive, cancellable buff.
+The channel's `duration_ms` and `gap_ms` still control coordination.
+Verify the spell's effect on the specific debuff. Divine Shield with early
+cancellation left Infected Wound stacks intact in the Gluth 25N test.
+
+```json
+{
+  "trigger": {
+    "shape": "unit_aura", "unit": "self", "aura": "stacking debuff", "min_stacks": 5,
+    "role": "offtank", "class": "paladin"
+  },
+  "actions": [{
+    "shape": "coordinated_cd", "priority": 8.9,
+    "params": {
+      "channel": "cleanse", "spells": ["divine shield"], "target": "self",
+      "auto_cancel_ms": 300, "duration_ms": 300, "gap_ms": 1000
+    }
+  }]
+}
+```
+
+Use `"@cd:ot_self_cd"` in a suppression rule to reserve that channel
+for the selected bots. This blocks the entire named channel. Ordinary
+class actions still need their own suppression entries.
 
 ## Suppress — data-driven multipliers (the `InitMultipliers` analog)
 

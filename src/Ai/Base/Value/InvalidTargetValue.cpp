@@ -6,6 +6,7 @@
 
 #include "InvalidTargetValue.h"
 #include "AttackersValue.h"
+#include "GroupControl.h"
 #include "Playerbots.h"
 #include "PvpValues.h"
 #include "Unit.h"
@@ -13,7 +14,7 @@
 bool InvalidTargetValue::Calculate()
 {
     Unit* target = AI_VALUE(Unit*, qualifier);
-    if (IsUnavailableCombatTarget(bot, target))
+    if (IsUnavailableCombatTarget(bot, target) || GroupControl::IsControlledTeammate(bot, target))
         return true;
 
     Unit* enemy = AI_VALUE(Unit*, "enemy player target");

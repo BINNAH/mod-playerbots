@@ -3,13 +3,16 @@
 #include "Action.h"
 #include "AiObjectContext.h"
 #include "GenericSpellActions.h"  // CastSpellAction / CastHealingSpellAction (@damage token)
+#include "JsonStrategyActions.h"
 #include "JsonStrategyLoader.h"
+#include "Player.h"
+#include "PlayerbotAI.h"
 #include "Timer.h"                // getMSTime (grace-window timer for suppress)
 #include "Trigger.h"
 
 void JsonRaidStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
 {
-    RaidJsonRuleSet& ruleSet = RaidJsonRuleSet::instance();
+    RaidJsonRuleSet& ruleSet = RaidJsonRuleSet::ForBot(botAI->GetBot()->GetGUID());
 
     // Lazy first load so the very first `.rjson on` has rules even before an
     // explicit `.rjson reload`.
@@ -29,7 +32,7 @@ void JsonRaidStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
 
 void JsonRaidStrategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
 {
-    RaidJsonRuleSet& ruleSet = RaidJsonRuleSet::instance();
+    RaidJsonRuleSet& ruleSet = RaidJsonRuleSet::ForBot(botAI->GetBot()->GetGUID());
     if (!ruleSet.Loaded())
         ruleSet.Load();
 
@@ -73,6 +76,11 @@ float JsonSuppressMultiplier::GetValue(Action* action)
     // Exact action-name match (the original behavior, e.g. "avoid aoe").
     if (_names.count(action->getName()))
         return 0.0f;
+
+    // Reserve one channel for an encounter without matching its full serialized spell list.
+    if (auto const* cooldown = dynamic_cast<JsonCoordinatedCdAction const*>(action))
+        if (_names.count("@cd:" + cooldown->GetChannel()))
+            return 0.0f;
 
     // Category token "@damage": zero every non-healing damage cast.
     if (_names.count("@damage") && dynamic_cast<CastSpellAction*>(action) &&

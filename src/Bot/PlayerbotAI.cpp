@@ -20,6 +20,7 @@
 #include "ExternalEventHelper.h"
 #include "GameObjectData.h"
 #include "GameTime.h"
+#include "GroupControl.h"
 #include "GuildMgr.h"
 #include "JsonStrategyLoader.h"
 #include "RaidCoordinator.h"
@@ -74,7 +75,7 @@ constexpr uint32 SPELL_DK_FROST_PRESENCE = 48263;
 constexpr uint32 SPELL_GRAVITY_LAPSE_TK = 39432;
 constexpr uint32 SPELL_GRAVITY_LAPSE_MGT = 44226;
 constexpr uint32 VEHICLE_FLAG_FIXED_POSITION = 0x00200000;
-}
+}  // namespace
 
 std::vector<std::string> PlayerbotAI::dispel_whitelist = {
     "mutating injection",
@@ -1696,6 +1697,9 @@ void PlayerbotAI::DoNextAction(bool min)
         }
     }
 
+    if (isBotAlive && bot->getClass() == CLASS_SHAMAN && bot->GetGroup() && !bot->IsCharmed())
+        GroupControl::CheckFireTotem(bot);
+
     currentEngine->DoNextAction(nullptr, 0, (minimal || min));
 
     if (minimal)
@@ -1832,7 +1836,7 @@ void PlayerbotAI::ApplyInstanceStrategies(uint32 mapId, bool tellMaster)
     // adding any C++ strategy. Cleared by `.rjson off`. See JsonStrategy/.
     if (RaidJsonMode::instance().IsActive(bot->GetGUID()))
     {
-        RaidJsonRuleSet& rs = RaidJsonRuleSet::instance();
+        RaidJsonRuleSet& rs = RaidJsonRuleSet::ForBot(bot->GetGUID());
         if (!rs.Loaded())
             rs.Load();
         if (!HasStrategy("json-raid", BOT_STATE_COMBAT))
@@ -3591,6 +3595,9 @@ bool PlayerbotAI::CanCastSpell(uint32 spellid, Unit* target, bool checkHasSpell,
         return false;
     }
 
+    if (GroupControl::BlocksDirectCast(bot, *spellInfo, target))
+        return false;
+
     if ((bot->GetShapeshiftForm() == FORM_FLIGHT || bot->GetShapeshiftForm() == FORM_FLIGHT_EPIC) && !bot->IsInCombat())
     {
         if (!sPlayerbotAIConfig.LogInGroupOnly || (bot->GetGroup() && HasGameClientMaster()))
@@ -3816,7 +3823,8 @@ bool PlayerbotAI::CastSpell(uint32 spellId, Unit* target, Item* itemTarget)
         return false;
 
     SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId);
-    if (!spellInfo)
+    if (!spellInfo || GroupControl::BlocksDirectCast(bot, *spellInfo, target) ||
+        GroupControl::BlocksAreaCast(bot, *spellInfo, *target))
         return false;
 
     Pet* pet = bot->GetPet();
@@ -4113,6 +4121,9 @@ bool PlayerbotAI::CastSpell(uint32 spellId, float x, float y, float z, Item* ite
 
     Pet* pet = bot->GetPet();
     SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId);
+    if (!spellInfo || GroupControl::BlocksAreaCast(bot, *spellInfo, Position(x, y, z)))
+        return false;
+
     if (pet && pet->HasSpell(spellId))
     {
         bool autocast = false;
@@ -4595,7 +4606,7 @@ bool PlayerbotAI::HasAuraToDispel(Unit* target, uint32 dispelType)
     if (!IsValidUnit(target) || !target->IsAlive())
         return false;
 
-    if (!IsValidPlayer(bot))
+    if (!IsValidPlayer(bot) || GroupControl::BlocksDispel(bot, target, DispelType(dispelType)))
         return false;
 
     bool isFriend = bot->IsFriendlyTo(target);

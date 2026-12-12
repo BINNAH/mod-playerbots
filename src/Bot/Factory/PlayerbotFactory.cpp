@@ -2340,8 +2340,14 @@ void Shuffle(std::vector<uint32>& items)
 //     }
 // }
 
-void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
+void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance, uint32 starterSlots)
 {
+    // Alternate sets only fill the requested, empty slots. Keep the normal
+    // factory's randomization and replacement behavior for all other callers.
+    if (starterSlots)
+        second_chance = false;
+    bool const needsShield = starterSlots && (bot->getClass() == CLASS_WARRIOR || bot->getClass() == CLASS_PALADIN) &&
+                             PlayerbotAI::IsTank(bot);
     if (level < 5)
     {
         // original items
@@ -2443,6 +2449,9 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
 
         Item* oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
 
+        if (starterSlots && (oldItem || !(starterSlots & (1u << slot))))
+            continue;
+
         if (second_chance && oldItem)
         {
             bot->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
@@ -2473,7 +2482,8 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
         }
 
         int32 desiredQuality = itemQuality;
-        if (urand(0, 100) < 100 * sPlayerbotAIConfig.RandomGearLoweringChance && desiredQuality > ITEM_QUALITY_NORMAL)
+        if (!starterSlots && urand(0, 100) < 100 * sPlayerbotAIConfig.RandomGearLoweringChance &&
+            desiredQuality > ITEM_QUALITY_NORMAL)
             desiredQuality--;
 
         uint32 const windowFloor = uint32(std::max((int32)bot->GetLevel() - delta, 0));
@@ -2515,6 +2525,8 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
                 }
                 levelTop = bot->GetLevel();
                 levelFloor = windowFloor;
+                if (starterSlots)
+                    return false;
             }
             return desiredQuality-- > ITEM_QUALITY_POOR;
         };
@@ -2531,7 +2543,7 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
                     for (uint32 itemId : sRandomItemMgr.GetEquipmentNew(requiredLevel, inventoryType))
                     {
                         uint32 skipProb = 25;
-                        if (urand(1, 100) <= skipProb)
+                        if (!starterSlots && urand(1, 100) <= skipProb)
                             continue;
 
                         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
@@ -2564,7 +2576,12 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
                              slot == EQUIPMENT_SLOT_CHEST || slot == EQUIPMENT_SLOT_WAIST ||
                              slot == EQUIPMENT_SLOT_LEGS || slot == EQUIPMENT_SLOT_FEET ||
                              slot == EQUIPMENT_SLOT_WRISTS || slot == EQUIPMENT_SLOT_HANDS) &&
-                            !CanEquipArmor(proto))
+                            (!CanEquipArmor(proto) ||
+                             (starterSlots && proto->SubClass != GetPreferredArmorType(bot->getClass()))))
+                            continue;
+
+                        if (needsShield && ((slot == EQUIPMENT_SLOT_MAINHAND && proto->InventoryType == INVTYPE_2HWEAPON) ||
+                                            (slot == EQUIPMENT_SLOT_OFFHAND && proto->InventoryType != INVTYPE_SHIELD)))
                             continue;
 
                         if (proto->Class == ITEM_CLASS_WEAPON && !CanEquipWeapon(proto))
@@ -5261,7 +5278,7 @@ void PlayerbotFactory::ApplyEnchantTemplate(uint8 spec)
     // const SpellItemEnchantmentEntry* a = sSpellItemEnchantmentStore.LookupEntry(1);
 }
 
-void PlayerbotFactory::ApplyEnchantAndGemsNew(bool /*destroyOld*/)
+void PlayerbotFactory::ApplyEnchantAndGemsNew(bool /*destroyOld*/, uint32 onlySlots)
 {
     std::vector<uint32> curCount = GetCurrentGemsCount();
     uint8 jewelersCount = 0;
@@ -5304,6 +5321,8 @@ void PlayerbotFactory::ApplyEnchantAndGemsNew(bool /*destroyOld*/)
     StatsWeightCalculator calculator(bot);
     for (uint8 slot = 0; slot < EQUIPMENT_SLOT_END; ++slot)
     {
+        if (onlySlots && !(onlySlots & (1u << slot)))
+            continue;
         if (slot == EQUIPMENT_SLOT_TABARD || slot == EQUIPMENT_SLOT_BODY)
             continue;
         Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);

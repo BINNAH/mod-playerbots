@@ -43,6 +43,7 @@ public:
         creators["json safezone"] = &JsonStrategyActionContext::json_safezone;
         creators["json posboss"] = &JsonStrategyActionContext::json_posboss;
         creators["json snarearea"] = &JsonStrategyActionContext::json_snarearea;
+        creators["json supportkite"] = &JsonStrategyActionContext::json_supportkite;
         creators["json tankswap"] = &JsonStrategyActionContext::json_tankswap;
         // Phase 3 actions
         creators["json avoidground"] = &JsonStrategyActionContext::json_avoidground;
@@ -64,6 +65,7 @@ private:
     static Action* json_safezone(PlayerbotAI* ai) { return new JsonTimedSafeZoneAction(ai); }
     static Action* json_posboss(PlayerbotAI* ai) { return new JsonPositionVsBossAction(ai); }
     static Action* json_snarearea(PlayerbotAI* ai) { return new JsonSnareAreaAction(ai); }
+    static Action* json_supportkite(PlayerbotAI* ai) { return new JsonSupportKiteAction(ai); }
     static Action* json_tankswap(PlayerbotAI* ai) { return new JsonTankSwapAction(ai); }
     static Action* json_avoidground(PlayerbotAI* ai) { return new JsonAvoidAoeGroundAction(ai); }
     static Action* json_coordcd(PlayerbotAI* ai) { return new JsonCoordinatedCdAction(ai); }

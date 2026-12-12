@@ -18,6 +18,7 @@
 #include "NamedObjectContext.h"     // Qualified
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // Shape A2 "orbit_point": walk the ring around (x, y). By default (interval 0)
@@ -29,7 +30,7 @@
 // waypoint are per-bot state on the instance (instances are per-bot-context,
 // same as timed_safe_zone's clock); it re-anchors to the nearest waypoint after
 // a long dormant gap so a fresh pull doesn't drag the tank to a stale slot.
-// Qualifier: "x,y,radius,segments,clockwise,interval" (interval optional).
+// Continuous orbits can opt into local steering with |kite=<csv>|clearance=<yd>|deviation=<yd>.
 class JsonOrbitPointAction : public RotateAroundTheCenterPointAction, public Qualified
 {
 public:
@@ -48,6 +49,10 @@ private:
     uint32 _lastStepMs = 0;      // per-bot: when the current waypoint was last advanced
     uint32 _curWp = 0;           // per-bot: currently-targeted waypoint (stepped mode)
     bool   _haveCurWp = false;   // per-bot: has _curWp been anchored yet
+    bool KitePack();
+    std::vector<std::string> _kiteTargets;
+    float _clearance = 0.0f;
+    float _maxDeviation = 0.0f;
 };
 
 // Shape A3/A4 "position_vs_boss": move to a single spot defined RELATIVE to the
@@ -133,6 +138,27 @@ private:
     float _radius = 0.0f;
     uint32 _minInterval = 3000;
     bool _valid = false;
+};
+
+// Keep a self-centered control spell on the largest group of tanked adds.
+class JsonSupportKiteAction : public MovementAction, public Qualified
+{
+public:
+    JsonSupportKiteAction(PlayerbotAI* ai) : MovementAction(ai, "json supportkite") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override;
+    std::string const getName() override { return "json supportkite::" + qualifier; }
+
+private:
+    std::string _add;
+    std::string _spell;
+    std::string _recover;
+    float _radius = 0.0f;
+    float _minHpPct = 0.0f;
+    uint32 _intervalMs = 0;
+    uint32 _lastCast = 0;
 };
 
 // Shape "attack": pick one creature from a candidate set and attack it, falling
@@ -236,6 +262,7 @@ private:
     std::string _targetsCsv;
     std::string _boss;
     bool _nearestDetect = true;  // default proximity scan (works pre-threat, the pull)
+    bool _waitForCombat = false;
     float _distance = 0.0f;
     bool _valid = false;
     bool _reached = false;       // per-bot latch: reached the add once -> hand off to C++
@@ -260,12 +287,14 @@ private:
 //                       >= 1 matching add within `range` (else yields) so a
 //                       cooldown isn't burned on an empty floor.
 //            nearest -> cast on the nearest matching add within `range` of the bot.
-//            leak    -> cast on the matching add NEAREST THE BOSS (the one about to
-//                       reach it), within `range` of the boss when `range` > 0.
-//   range  : self/nearest measure from the BOT, leak from the boss (0 = unbounded).
-//   boss   : boss name (needed for target=leak).
+//            leak    -> prefer boss-bound, then unprotected, then tanked adds.
+//            loose   -> as leak, but never target an add held by a tank or self.
+//            incoming -> only unclaimed or boss-bound adds, measured from the bot.
+//            cluster -> choose the densest group in range.
+//   range  : leak/loose measure from the boss, others from the bot (0 = unbounded).
+//   boss   : boss name (needed for leak/loose).
 // Qualifier:
-// "spells=a,b,c|add=<name/entry>|target=<self|nearest|leak>|range=<y>|boss=<name>".
+// "spells=a,b,c|add=<name/entry>|target=<self|nearest|leak|loose|incoming|cluster>|range=<y>|boss=<name>".
 class JsonSnareAreaAction : public Action, public Qualified
 {
 public:
@@ -280,8 +309,19 @@ private:
     std::vector<std::string> _spells;
     std::string _add;
     std::string _boss;
-    int _targetMode = 0;   // 0 = self, 1 = nearest, 2 = leak
+    enum class TargetMode
+    {
+        Self,
+        Nearest,
+        Leak,
+        Loose,
+        Incoming,
+        Cluster
+    };
+    TargetMode _targetMode = TargetMode::Self;
     float _range = 0.0f;
+    float _maxHpPct = 0.0f;
+    float _minHpPct = 0.0f;
 };
 
 // Shape "tank_adds": off-tank (assist-tank index 0) picks up every living add
@@ -424,7 +464,7 @@ private:
 // Shape "coordinated_cd" (alias "request_cd"): requests the next ready cooldown
 // on a named RaidCoordinator channel (e.g. "tank_defensive", "tank_external",
 // "raid_cd") so tanks and healers stagger CDs instead of overlapping them.
-// Qualifier: "channel=<name>|spells=<csv>|target=<self|maintank|lowest_tank|lowest_raid>|dur=<ms>|gap=<ms>|callout=<text>".
+// Optional cancel=<ms> cancels only the acting bot's own removable self-buff.
 class JsonCoordinatedCdAction : public Action, public Qualified
 {
 public:
@@ -434,6 +474,7 @@ public:
     bool Execute(Event event) override;
     bool isUseful() override { return !_spells.empty(); }
     std::string const getName() override { return "json coordcd::" + qualifier; }
+    std::string const& GetChannel() const { return _channel; }
 
 private:
     std::string _channel;
@@ -441,6 +482,7 @@ private:
     std::string _targetMode;
     uint32 _durationMs = 10000;
     uint32 _gapMs = 8000;
+    uint32 _autoCancelMs = 0;
     std::string _callout;
 };
 

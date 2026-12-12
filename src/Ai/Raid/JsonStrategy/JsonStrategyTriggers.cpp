@@ -4,6 +4,7 @@
 #include "JsonStrategyShapeUtil.h"
 #include "Playerbots.h"
 #include "RaidCoordinator.h"
+#include "Timer.h"
 
 #include <algorithm>
 #include <cctype>
@@ -109,8 +110,29 @@ static bool RoleMatches(PlayerbotAI* botAI, Player* bot, std::string const& role
     return !hasPositive || positiveHit;
 }
 
-// Stable role-split partition ("i/n").
-static bool RoleSplitMatches(Player* bot, std::string const& role, std::string const& split)
+static bool ClassMatches(Player* bot, std::string const& classCsv)
+{
+    if (classCsv.empty())
+        return true;
+
+    uint8 c = bot->getClass();
+    for (std::string const& cls : JsonSplit(classCsv, ','))
+    {
+        if ((cls == "warrior" && c == CLASS_WARRIOR) || (cls == "paladin" && c == CLASS_PALADIN) ||
+            (cls == "hunter" && c == CLASS_HUNTER) || (cls == "rogue" && c == CLASS_ROGUE) ||
+            (cls == "priest" && c == CLASS_PRIEST) || (cls == "shaman" && c == CLASS_SHAMAN) ||
+            (cls == "mage" && c == CLASS_MAGE) || (cls == "warlock" && c == CLASS_WARLOCK) ||
+            (cls == "druid" && c == CLASS_DRUID) ||
+            ((cls == "deathknight" || cls == "dk") && c == CLASS_DEATH_KNIGHT))
+            return true;
+    }
+    return false;
+}
+
+// Stable role+class-split partition ("i/n").
+// When classCsv is non-empty, partitions only members matching BOTH role and class
+// (so e.g. role="dps", class="hunter", split="1/2" cleanly selects 1 of 2 Hunters).
+static bool RoleSplitMatches(Player* bot, std::string const& role, std::string const& classCsv, std::string const& split)
 {
     if (split.empty())
         return true;
@@ -129,7 +151,7 @@ static bool RoleSplitMatches(Player* bot, std::string const& role, std::string c
         if (!member || member->GetMapId() != bot->GetMapId())
             continue;
         PlayerbotAI* memberAI = GET_PLAYERBOT_AI(member);
-        if (!memberAI || !RoleMatches(memberAI, member, role))
+        if (!memberAI || !RoleMatches(memberAI, member, role) || !ClassMatches(member, classCsv))
             continue;
         if (member == bot)
             myRank = count;
@@ -138,25 +160,6 @@ static bool RoleSplitMatches(Player* bot, std::string const& role, std::string c
     if (myRank < 0 || count == 0)
         return false;
     return ((myRank * parts) / count) + 1 == idx;
-}
-
-static bool ClassMatches(Player* bot, std::string const& classCsv)
-{
-    if (classCsv.empty())
-        return true;
-
-    uint8 c = bot->getClass();
-    for (std::string const& cls : JsonSplit(classCsv, ','))
-    {
-        if ((cls == "warrior" && c == CLASS_WARRIOR) || (cls == "paladin" && c == CLASS_PALADIN) ||
-            (cls == "hunter" && c == CLASS_HUNTER) || (cls == "rogue" && c == CLASS_ROGUE) ||
-            (cls == "priest" && c == CLASS_PRIEST) || (cls == "shaman" && c == CLASS_SHAMAN) ||
-            (cls == "mage" && c == CLASS_MAGE) || (cls == "warlock" && c == CLASS_WARLOCK) ||
-            (cls == "druid" && c == CLASS_DRUID) ||
-            ((cls == "deathknight" || cls == "dk") && c == CLASS_DEATH_KNIGHT))
-            return true;
-    }
-    return false;
 }
 
 static bool MatchesNameOrEntry(PlayerbotAI* botAI, Unit* unit, std::string const& token)
@@ -194,6 +197,21 @@ static Unit* FindBossUnit(PlayerbotAI* botAI, AiObjectContext* context, std::str
     if (nearestDetect)
         return FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), query);
     return AI_VALUE2(Unit*, "find target", query);
+}
+
+// Inspecting a secondary unit must not reset the selected encounter's clock, slots or cooldowns.
+static bool ObserveEncounterBoss(RaidCoordinator& coord, Player* bot, Unit* unit, std::string const& name)
+{
+    RaidJsonMode const& mode = RaidJsonMode::instance();
+    if (name != "*")
+    {
+        std::string const selected = mode.EngagedBoss(bot->GetGUID());
+        if (!selected.empty() && selected != "*" && !IEquals(selected, name))
+            return false;
+    }
+
+    coord.ObserveBoss(unit, name == "*" ? ToLowerStr(unit->GetName()) : name, mode.PullEpoch());
+    return true;
 }
 
 static bool JsonBossActive(PlayerbotAI* botAI, AiObjectContext* context, Player* bot, std::string const& boss)
@@ -364,15 +382,14 @@ bool JsonEncounterActiveTrigger::IsActive()
     if (!bossUnit)
         return false;
 
-    // Keep RaidCoordinator synced with live boss state on every active observation
-    std::string const obsName = (_bossLower == "*") ? ToLowerStr(bossUnit->GetName()) : _bossLower;
     RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
-    coord.ObserveBoss(bossUnit, obsName, RaidJsonMode::instance().PullEpoch());
+    bool const primary = ObserveEncounterBoss(coord, bot, bossUnit, _bossLower);
 
-    // Announce once per pull in live raid chat (no-op in headless bot-only .rsim)
-    if (bossUnit->IsInCombat())
+    // Fast-forward guarantees no human listeners. Avoid building the callout for every trigger.
+    if (primary && bossUnit->IsInCombat() && !Acore::SimClock::IsFastForwarding())
     {
-        RaidJsonRuleSet const& rs = RaidJsonRuleSet::instance();
+        std::string const& obsName = coord.BossName();
+        RaidJsonRuleSet const& rs = RaidJsonRuleSet::ForBot(bot->GetGUID());
         std::string msg = "[RaidJson] Engaged " + bossUnit->GetName() + " -- " +
                           (rs.HasBoss(obsName) ? "boss JSON + _global.json active" : "_global.json active (no boss-specific JSON)") +
                           " (" + std::to_string(rs.RuleCount()) + " rules; C++ boss AI off)";
@@ -385,7 +402,7 @@ bool JsonEncounterActiveTrigger::IsActive()
     if (!ClassMatches(bot, _klass))
         return false;
 
-    if (!_split.empty() && !RoleSplitMatches(bot, _role, _split))
+    if (!_split.empty() && !RoleSplitMatches(bot, _role, _klass, _split))
         return false;
 
     if (_checkHpBelow && bossUnit->GetHealthPct() > _hpBelow)
@@ -466,6 +483,8 @@ void JsonAddsNearTrigger::Qualify(std::string const qual)
     _range = (float)std::atof(JsonKv(qual, "range", "0").c_str());
     _count = (uint32)std::strtoul(JsonKv(qual, "count", "1").c_str(), nullptr, 10);
     _ofBoss = (JsonKv(qual, "of") == "boss");
+    _maxHpPct = (float)std::atof(JsonKv(qual, "maxhp", "0").c_str());
+    _minHpPct = (float)std::atof(JsonKv(qual, "minhp", "0").c_str());
 }
 
 bool JsonAddsNearTrigger::IsActive()
@@ -503,6 +522,10 @@ bool JsonAddsNearTrigger::IsActive()
                 break;
             }
         if (!matchesAdd)
+            continue;
+        if (_maxHpPct > 0.0f && unit->GetHealthPct() > _maxHpPct)
+            continue;
+        if (_minHpPct > 0.0f && unit->GetHealthPct() < _minHpPct)
             continue;
         if (_range > 0.0f && ref->GetExactDist2d(unit) > _range)
             continue;
@@ -691,7 +714,7 @@ bool JsonManualEngageTrigger::IsActive()
     if (!RoleMatches(botAI, bot, _role))
         return false;
 
-    if (!_split.empty() && !RoleSplitMatches(bot, _role, _split))
+    if (!_split.empty() && !RoleSplitMatches(bot, _role, "", _split))
         return false;
 
     if (!_add.empty())
@@ -765,7 +788,7 @@ bool JsonPreCastWindowTrigger::IsActive()
         return false;
 
     RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
-    coord.ObserveBoss(boss, _bossLower, RaidJsonMode::instance().PullEpoch());
+    ObserveEncounterBoss(coord, bot, boss, _bossLower);
 
     // Update the shared clock from every bot that observes the boss so all 25
     // bots stay tightly synchronized even before role/aura/hp gates open.
@@ -814,7 +837,7 @@ bool JsonBossHpTrigger::IsActive()
     if (!boss)
         return false;
 
-    RaidCoordinatorMgr::instance().GetFor(bot).ObserveBoss(boss, _bossLower, RaidJsonMode::instance().PullEpoch());
+    ObserveEncounterBoss(RaidCoordinatorMgr::instance().GetFor(bot), bot, boss, _bossLower);
 
     float hp = boss->GetHealthPct();
     return hp <= _below && hp >= _above;
@@ -834,6 +857,7 @@ void JsonUnitAuraTrigger::Qualify(std::string const qual)
     _auraId = _auraIsId ? (uint32)std::strtoul(_aura.c_str(), nullptr, 10) : 0;
     _present = (JsonKv(qual, "present", "1") != "0");
     _minStacks = (uint32)std::strtoul(JsonKv(qual, "stacks", "1").c_str(), nullptr, 10);
+    _split = JsonKv(qual, "split");
     if (_minStacks == 0)
         _minStacks = 1;
     _includeCast = (JsonKv(qual, "cast", "1") != "0");
@@ -874,6 +898,9 @@ bool JsonUnitAuraTrigger::IsActive()
     if (!ClassMatches(bot, _klass))
         return false;
 
+    if (!RoleSplitMatches(bot, _role, _klass, _split))
+        return false;
+
     if (_unitSpec == "any_raid")
     {
         bool found = false;
@@ -903,7 +930,7 @@ bool JsonUnitAuraTrigger::IsActive()
     {
         u = FindBossUnit(botAI, context, _boss, _nearestDetect);
         if (u)
-            RaidCoordinatorMgr::instance().GetFor(bot).ObserveBoss(u, _bossLower, RaidJsonMode::instance().PullEpoch());
+            ObserveEncounterBoss(RaidCoordinatorMgr::instance().GetFor(bot), bot, u, _bossLower);
     }
     else
     {
@@ -947,7 +974,7 @@ bool JsonBossCastTrigger::IsActive()
         return false;
 
     RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
-    coord.ObserveBoss(boss, _bossLower, RaidJsonMode::instance().PullEpoch());
+    bool const primary = ObserveEncounterBoss(coord, bot, boss, _bossLower);
 
     if (!RoleMatches(botAI, bot, _role))
         return false;
@@ -958,7 +985,7 @@ bool JsonBossCastTrigger::IsActive()
     {
         if (UnitCastingToken(boss, _spellTokens[i]))
             return true;
-        if (_windowMs > 0 && coord.WasSpellCastRecently(_spellTokensLower[i], _windowMs))
+        if (primary && _windowMs > 0 && coord.WasSpellCastRecently(_spellTokensLower[i], _windowMs))
             return true;
     }
     return false;
@@ -971,7 +998,9 @@ void JsonTankLowHpTrigger::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
     _hpPct = (float)std::atof(JsonKv(qual, "hp", "60").c_str());
-    _anyTank = (JsonKv(qual, "which", "maintank") == "any_tank");
+    std::string const which = JsonKv(qual, "which", "maintank");
+    _anyTank = which == "any_tank";
+    _self = which == "self";
     _role = JsonKv(qual, "role");
     _klass = JsonKv(qual, "class");
 }
@@ -982,6 +1011,9 @@ bool JsonTankLowHpTrigger::IsActive()
         return false;
     if (!ClassMatches(bot, _klass))
         return false;
+
+    if (_self)
+        return bot->IsAlive() && botAI->IsTank(bot) && bot->GetHealthPct() <= _hpPct;
 
     if (!_anyTank)
     {

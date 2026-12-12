@@ -73,6 +73,8 @@ private:
     float       _range = 0.0f;
     uint32      _count = 1;
     bool        _ofBoss = false;
+    float       _maxHpPct = 0.0f;
+    float       _minHpPct = 0.0f;
 };
 
 // Shape "aggro_by": adds_near + victim filter (only counts adds currently attacking this bot).
@@ -236,6 +238,7 @@ private:
     uint32      _auraId = 0;
     bool        _present = true;
     uint32      _minStacks = 1;
+    std::string _split;
     bool        _includeCast = true;
     std::string _role;
     std::string _klass;
@@ -265,8 +268,8 @@ private:
     bool        _nearestDetect = false;
 };
 
-// Shape "tank_low_hp": fires while main tank (or any tank) is alive and <= hp_pct.
-// Qualifier: "hp=<pct>|which=<maintank|any_tank>|role=<csv>|class=<csv>".
+// Shape "tank_low_hp": check the main tank, any tank, or the acting tank itself.
+// Qualifier: "hp=<pct>|which=<maintank|any_tank|self>|role=<csv>|class=<csv>".
 class JsonTankLowHpTrigger : public Trigger, public Qualified
 {
 public:
@@ -279,6 +282,7 @@ public:
 private:
     float       _hpPct = 60.0f;
     bool        _anyTank = false;
+    bool        _self = false;
     std::string _role;
     std::string _klass;
 };

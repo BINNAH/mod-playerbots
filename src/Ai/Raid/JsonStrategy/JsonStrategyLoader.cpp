@@ -2,14 +2,13 @@
 
 #include "Config.h"
 #include "Log.h"
+#include "json.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-
-#include "json.hpp"
 
 static std::string ToLower(std::string s)
 {
@@ -24,6 +23,27 @@ RaidJsonRuleSet& RaidJsonRuleSet::instance()
 {
     static RaidJsonRuleSet inst;
     return inst;
+}
+
+RaidJsonRuleSet& RaidJsonRuleSet::Simulation()
+{
+    static RaidJsonRuleSet simulation;
+    return simulation;
+}
+
+RaidJsonRuleSet& RaidJsonRuleSet::ForBot(ObjectGuid guid)
+{
+    RaidJsonRuleSet& simulation = Simulation();
+    return simulation._simBots.contains(guid) ? simulation : instance();
+}
+
+void RaidJsonRuleSet::LoadSimulation(std::vector<ObjectGuid> const& roster, std::string const& dir,
+                                     std::string const& boss)
+{
+    SetDirOverride(dir);
+    LoadRules(ToLower(boss));
+    _simBots.clear();
+    _simBots.insert(roster.begin(), roster.end());
 }
 
 RaidJsonMode& RaidJsonMode::instance()
@@ -347,6 +367,20 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
             }
             q += "|boss=" + boss;
         }
+        float maxHp = t.value("max_hp_pct", 0.0f);
+        float minHp = t.value("min_hp_pct", 0.0f);
+        if (maxHp > 0.0f)
+        {
+            char hbuf[32];
+            std::snprintf(hbuf, sizeof(hbuf), "|maxhp=%.4f", maxHp);
+            q += hbuf;
+        }
+        if (minHp > 0.0f)
+        {
+            char hbuf[32];
+            std::snprintf(hbuf, sizeof(hbuf), "|minhp=%.4f", minHp);
+            q += hbuf;
+        }
         out = "json addsnear::" + q;
         return true;
     }
@@ -567,6 +601,10 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
         std::string detect = t.value("detect", std::string());
         if (!detect.empty())
             q += "|detect=" + detect;
+        std::string split = t.value("split", std::string());
+        if (!split.empty())
+            q += "|split=" + split;
+
         out = "json unitaura::" + q;
         return true;
     }
@@ -685,6 +723,11 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
 
 void RaidJsonRuleSet::Load()
 {
+    LoadRules({});
+}
+
+void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
+{
     std::vector<JsonResolvedRule> rules;
     std::vector<JsonResolvedSuppress> suppress;
     std::map<std::string, JsonBossComposition> compositions;
@@ -708,6 +751,7 @@ void RaidJsonRuleSet::Load()
         errors.push_back("directory not found: " + _sourceDir);
         LOG_ERROR("server.loading", "[RaidJson] directory not found: {}", _sourceDir);
         _rules = std::move(rules);
+        _suppress.clear();
         _compositions.clear();
         _bosses.clear();
         _errors = std::move(errors);
@@ -723,7 +767,6 @@ void RaidJsonRuleSet::Load()
         if (entry.path().extension() != ".json")
             continue;
 
-        ++fileCount;
         std::string fname = entry.path().filename().string();
 
         std::ifstream in(entry.path());
@@ -746,6 +789,10 @@ void RaidJsonRuleSet::Load()
         }
 
         std::string fileBoss = j.value("boss", std::string());
+        if (!bossFilter.empty() && !fileBoss.empty() && fileBoss != "*" && ToLower(fileBoss) != bossFilter)
+            continue;
+
+        ++fileCount;
         if (!fileBoss.empty() && fileBoss != "*")
             bosses.insert(ToLower(fileBoss));  // a `.rjson pull <boss>` target
 
@@ -836,6 +883,35 @@ void RaidJsonRuleSet::Load()
                         if (segments == 0)
                             segments = 16u;
                         act.name = "json orbit::" + OrbitQualifier(x, y, radius, segments, clockwise, interval);
+                        if (p.contains("kite"))
+                        {
+                            std::string const targets = JsonListToCsv(p["kite"]);
+                            if (targets.empty() || targets.find('|') != std::string::npos || interval != 0 ||
+                                !p.contains("x") || !p.contains("y") || radius <= 0.0f ||
+                                (p.contains("clearance") && !p["clearance"].is_number()) ||
+                                (p.contains("max_deviation") && !p["max_deviation"].is_number()))
+                            {
+                                errors.push_back(fname +
+                                                 ": kite requires target(s) and a continuous orbit with a center");
+                                continue;
+                            }
+
+                            float const clearance = p.value("clearance", 8.0f);
+                            float const deviation = p.value("max_deviation", std::min(5.0f, radius * 0.3f));
+                            if (clearance <= 0.0f || deviation <= 0.0f || deviation >= radius)
+                            {
+                                errors.push_back(fname + ": kite needs clearance > 0 and 0 < max_deviation < radius");
+                                continue;
+                            }
+
+                            act.name += "|kite=" + targets + "|clearance=" + std::to_string(clearance) +
+                                        "|deviation=" + std::to_string(deviation);
+                        }
+                        else if (p.contains("clearance") || p.contains("max_deviation"))
+                        {
+                            errors.push_back(fname + ": orbit_point clearance and max_deviation require kite");
+                            continue;
+                        }
                     }
                     else if (shape == "stack_point")
                     {
@@ -991,7 +1067,31 @@ void RaidJsonRuleSet::Load()
                             q += "|boss=" + boss;
                         if (!thenSet.empty())
                             q += "|then=" + thenSet;
+                        if (p.value("wait_for_combat", false))
+                            q += "|wait=1";
+
                         act.name = "json movetotarget::" + q;
+                    }
+                    else if (shape == "support_kite")
+                    {
+                        std::string const add = p.contains("add") ? JsonListToCsv(p["add"]) : "";
+                        std::string const spell = p.value("spell", std::string());
+                        std::string const recover = p.value("recover", std::string());
+                        float const radius = p.value("radius", 10.0f);
+                        float const minHp = p.value("min_hp_pct", 0.0f);
+                        int const interval = p.value("interval", 5000);
+                        if (add.empty() || add.find_first_of(",|") != std::string::npos || spell.empty() ||
+                            spell.find('|') != std::string::npos || recover.find('|') != std::string::npos ||
+                            radius <= 0.0f || interval <= 0 || minHp < 0.0f || minHp > 100.0f)
+                        {
+                            errors.push_back(fname +
+                                             ": support_kite needs one add, a spell, positive radius and "
+                                             "interval, and min_hp_pct in [0,100]");
+                            continue;
+                        }
+                        act.name = "json supportkite::add=" + add + "|spell=" + spell + "|recover=" + recover +
+                                   "|radius=" + std::to_string(radius) + "|minhp=" + std::to_string(minHp) +
+                                   "|interval=" + std::to_string(interval);
                     }
                     else if (shape == "snare_area")
                     {
@@ -1021,9 +1121,16 @@ void RaidJsonRuleSet::Load()
                             continue;
                         }
                         std::string target = p.value("target", std::string("self"));
-                        if (target != "self" && target != "nearest" && target != "leak")
+                        if (target != "self" && target != "nearest" && target != "leak" && target != "loose" &&
+                            target != "incoming" && target != "cluster")
                         {
-                            errors.push_back(fname + ": snare_area params.target must be 'self', 'nearest' or 'leak'");
+                            errors.push_back(
+                                fname + ": snare_area target must be self, nearest, leak, loose, incoming or cluster");
+                            continue;
+                        }
+                        if ((target == "loose" || target == "incoming") && p.value("boss", fileBoss).empty())
+                        {
+                            errors.push_back(fname + ": snare_area target " + target + " needs a boss");
                             continue;
                         }
                         float range = p.value("range", 0.0f);
@@ -1034,6 +1141,20 @@ void RaidJsonRuleSet::Load()
                         std::string boss = p.value("boss", fileBoss);
                         if (!boss.empty())
                             q += "|boss=" + boss;
+                        float maxHp = p.value("max_hp_pct", 0.0f);
+                        float minHp = p.value("min_hp_pct", 0.0f);
+                        if (maxHp > 0.0f)
+                        {
+                            char hbuf[32];
+                            std::snprintf(hbuf, sizeof(hbuf), "|maxhp=%.4f", maxHp);
+                            q += hbuf;
+                        }
+                        if (minHp > 0.0f)
+                        {
+                            char hbuf[32];
+                            std::snprintf(hbuf, sizeof(hbuf), "|minhp=%.4f", minHp);
+                            q += hbuf;
+                        }
                         act.name = "json snarearea::" + q;
                     }
                     else if (shape == "tank_adds")
@@ -1180,6 +1301,18 @@ void RaidJsonRuleSet::Load()
                         std::string callout = p.value("callout", std::string());
                         std::string q = "channel=" + channel + "|spells=" + spells + "|target=" + target +
                                         "|dur=" + std::to_string(dur) + "|gap=" + std::to_string(gap);
+                        if (p.contains("auto_cancel_ms"))
+                        {
+                            auto const& delay = p["auto_cancel_ms"];
+                            if (target != "self" || !delay.is_number_unsigned() || delay < 1 || delay > 5000)
+                            {
+                                errors.push_back(fname + ": auto_cancel_ms requires self and 1..5000 ms");
+                                continue;
+                            }
+
+                            q += "|cancel=" + std::to_string(delay.get<uint32>());
+                        }
+
                         if (!callout.empty())
                             q += "|callout=" + callout;
                         act.name = "json coordcd::" + q;

@@ -9,16 +9,22 @@
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
+#include "GroupControl.h"
 #include "JsonStrategyLoader.h"  // RaidJsonMode (pull-epoch -- fresh-pull latch reset)
 #include "JsonStrategyShapeUtil.h"
 #include "MotionMaster.h"
+#include "ObjectAccessor.h"
+#include "PathGenerator.h"
 #include "Playerbots.h"
 #include "RaidCoordinator.h"
+#include "SpellAuras.h"
 #include "SpellHistory.h"
+#include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "Timer.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -47,6 +53,13 @@ void JsonOrbitPointAction::Qualify(std::string const qual)
     intervals = segments;
     clockwise = (cw != 0);
     _stepIntervalMs = (parsed >= 6) ? interval : 0u;
+    _kiteTargets = JsonSplit(JsonKv(qual, "kite"), ',');
+    _clearance = std::strtof(JsonKv(qual, "clearance").c_str(), nullptr);
+    _maxDeviation = std::strtof(JsonKv(qual, "deviation").c_str(), nullptr);
+    if (!_kiteTargets.empty() &&
+        (_stepIntervalMs || _clearance <= 0.0f || _maxDeviation <= 0.0f || _maxDeviation >= radius))
+        return;
+
     // A re-qualify (reload with edited params) is a fresh action — drop the clock.
     _lastStepMs = 0;
     _curWp = 0;
@@ -97,6 +110,9 @@ bool JsonOrbitPointAction::Execute(Event event)
 {
     if (!_valid)
         return false;
+
+    if (!_kiteTargets.empty())
+        return KitePack();
 
     // In continuous kite mode (e.g. Anub'Rekhan Locust Swarm, Gluth zombie kiting),
     // sprint forward at full 100% run speed (noBackpedal=true) instead of 55% backpedal,
@@ -248,9 +264,14 @@ bool JsonStackPointAction::Execute(Event event)
     // ramp, same as the C++ ThaddiusAttackNearestPetAction's MoveTo(tankPosZ)).
     if (_hasZ)
     {
-        if (bot->GetExactDist(x, y, _z) > distance &&
-            MoveTo(bot->GetMapId(), x, y, _z, false, false, false, false, MovementPriority::MOVEMENT_COMBAT))
-            return true;
+        if (bot->GetExactDist(x, y, _z) > distance)
+        {
+            // A duplicate destination still has an active spline. Don't stop midway to cast.
+            if (MoveTo(bot->GetMapId(), x, y, _z, false, false, false, false, MovementPriority::MOVEMENT_COMBAT) ||
+                bot->isMoving())
+                return true;
+        }
+
         return _hold;
     }
 
@@ -315,10 +336,6 @@ bool JsonSpreadAction::Execute(Event /*event*/)
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// attack  (merged former attack_target + attack_priority + attack_nearest)
-// ---------------------------------------------------------------------------
-
 // Match `unit` against `token`: an all-digit token compares the creature entry
 // id, anything else the (case-insensitive) creature name.
 static bool MatchesNameOrEntry(PlayerbotAI* botAI, Unit* unit, std::string const& token)
@@ -330,6 +347,134 @@ static bool MatchesNameOrEntry(PlayerbotAI* botAI, Unit* unit, std::string const
     return botAI->EqualLowercaseName(unit->GetName(), token);
 }
 
+namespace
+{
+struct KiteThreat
+{
+    float X, Y;  // relative to the bot
+    float Vx, Vy;
+    float Clearance;
+    bool Pursuing;
+
+    float Risk(float dx, float dy, float seconds) const
+    {
+        // Closest approach along both motions, including crossings with a safe endpoint.
+        float const rx = Vx * seconds - dx;
+        float const ry = Vy * seconds - dy;
+        float const lengthSquared = rx * rx + ry * ry;
+        float const t = lengthSquared > 0.0f ? std::clamp(-(X * rx + Y * ry) / lengthSquared, 0.0f, 1.0f) : 0.0f;
+        auto deficit = [&](float fraction)
+        {
+            float const gap = std::hypot(X + fraction * rx, Y + fraction * ry);
+            return std::max(0.0f, Clearance - gap);
+        };
+
+        // When already surrounded, reward opening a gap even though every path starts in melee.
+        float const closest = deficit(t);
+        float const end = deficit(1.0f);
+        return (closest * closest + end * end) * (Pursuing ? 1.0f : 0.5f);
+    }
+};
+}  // namespace
+
+bool JsonOrbitPointAction::KitePack()
+{
+    constexpr auto priority = MovementPriority::MOVEMENT_COMBAT;
+    if (!IsMovingAllowed() || IsWaitingForLastMove(priority))
+        return true;
+
+    constexpr float lookAheadSeconds = 1.5f;
+    constexpr float maxArc = 0.8f;
+    constexpr std::array offsets = {0.0f, 0.5f, -0.5f, 1.0f, -1.0f};
+    float const speed = bot->GetSpeed(MOVE_RUN);
+    if (speed <= 0.0f)
+        return true;
+
+    float const x = bot->GetPositionX();
+    float const y = bot->GetPositionY();
+    float const angle = std::atan2(y - center_y, x - center_x);
+    float const arc = std::min(maxArc, speed * lookAheadSeconds / radius);
+    float const next = angle + (clockwise ? arc : -arc);
+    float const cosNext = std::cos(next);
+    float const sinNext = std::sin(next);
+
+    std::vector<KiteThreat> threats;
+    GuidVector const& nearby = AI_VALUE(GuidVector, "nearest npcs");
+    for (ObjectGuid const& guid : nearby)
+    {
+        Unit* unit = botAI->GetUnit(guid);
+        if (!unit || !unit->IsAlive() || !unit->GetVictim())
+            continue;
+
+        if (std::none_of(_kiteTargets.begin(), _kiteTargets.end(),
+                         [&](auto const& token) { return MatchesNameOrEntry(botAI, unit, token); }))
+            continue;
+
+        float const reach = unit->GetMeleeRange(bot) + unit->GetLeewayBonusRange(bot);
+        float const gap = std::max(_clearance, reach);
+        float const pace = unit->isMoving() ? unit->GetSpeed(unit->IsWalking() ? MOVE_WALK : MOVE_RUN) : 0.0f;
+        float const heading = unit->GetOrientation();
+        threats.push_back({unit->GetPositionX() - x, unit->GetPositionY() - y, pace * std::cos(heading),
+                           pace * std::sin(heading), gap, unit->GetVictim() == bot});
+    }
+
+    struct Route
+    {
+        float X, Y, Offset, Cost;
+    };
+    std::array<Route, offsets.size()> routes;
+    for (size_t i = 0; i < offsets.size(); ++i)
+    {
+        float const offset = offsets[i] * _maxDeviation;
+        float const goalX = center_x + (radius + offset) * cosNext;
+        float const goalY = center_y + (radius + offset) * sinNext;
+        float const dx = goalX - x;
+        float const dy = goalY - y;
+        float const length = std::hypot(dx, dy);
+        float const seconds = std::min(lookAheadSeconds, length / speed);
+        float const scale = speed * seconds / std::max(0.01f, length);
+        float worst = 0.0f;
+        float total = 0.0f;
+        for (KiteThreat const& threat : threats)
+        {
+            float const risk = threat.Risk(dx * scale, dy * scale, seconds);
+            worst = std::max(worst, risk);
+            total += risk;
+        }
+
+        // Prefer the ring on clear stretches. Avoid trading one direct collision for many small gains.
+        routes[i] = {goalX, goalY, offset, worst + total * 0.25f + offsets[i] * offsets[i]};
+    }
+
+    std::stable_sort(routes.begin(), routes.end(), [](Route const& a, Route const& b) { return a.Cost < b.Cost; });
+    auto record = [&](char const* outcome)
+    {
+        if (RaidJsonMode::instance().IsTelemetryEnabled())
+            RaidCoordinatorMgr::instance().GetFor(bot).RecordActionOutcome("orbit_point:kite", outcome);
+    };
+
+    for (Route const& route : routes)
+    {
+        float z = bot->GetPositionZ();
+        bot->UpdateAllowedPositionZ(route.X, route.Y, z);
+        if (!bot->IsWithinLOS(route.X, route.Y, z))
+            continue;
+
+        // Release the movement lock one reaction early so the next leg can start before the spline ends.
+        if (MoveTo(bot->GetMapId(), route.X, route.Y, z, false, false, false, false, priority, true, false, true))
+        {
+            record(route.Offset > 0.0f ? "outside" : route.Offset < 0.0f ? "inside" : "on_ring");
+            return true;
+        }
+    }
+
+    record("no_move");
+    return bot->isMoving();
+}
+
+// ---------------------------------------------------------------------------
+// attack
+// ---------------------------------------------------------------------------
 void JsonAttackAction::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
@@ -382,7 +527,7 @@ bool JsonAttackAction::Execute(Event /*event*/)
                     match = true;
                     break;
                 }
-            if (!match)
+            if (!match || !bot->IsValidAttackTarget(unit))
                 continue;
 
             // Optional candidate filters: only adds at/below a HP% (e.g. the 5%
@@ -417,7 +562,7 @@ bool JsonAttackAction::Execute(Event /*event*/)
             bossQuery = RaidJsonMode::instance().EngagedBoss(bot->GetGUID());
         Unit* bossU = bossQuery.empty() ? AI_VALUE(Unit*, "boss target")
                                         : AI_VALUE2(Unit*, "find target", bossQuery);
-        if (bossU && !isExcluded(bossU))
+        if (bossU && !isExcluded(bossU) && bot->IsValidAttackTarget(bossU))
             target = bossU;
     }
 
@@ -445,6 +590,7 @@ void JsonMoveToTargetAction::Qualify(std::string const qual)
     _nearestDetect = (JsonKv(qual, "detect", "nearest") != "threat");
     _distance = (float)std::atof(JsonKv(qual, "distance", "0").c_str());
     _thenCsv = JsonKv(qual, "then");
+    _waitForCombat = JsonKv(qual, "wait") == "1";
     _lastLogMs = 0;
     _reached = false;
     _everReached = false;
@@ -492,7 +638,8 @@ bool JsonMoveToTargetAction::Execute(Event /*event*/)
         for (ObjectGuid const& guid : candidates)
         {
             Unit* unit = botAI->GetUnit(guid);
-            if (!unit || !unit->IsAlive())
+            // A feigning add can still be alive while the next phase is already moving us away.
+            if (!unit || !unit->IsAlive() || unit->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE))
                 continue;
             bool match = false;
             for (std::string const& token : tokens)
@@ -579,6 +726,43 @@ bool JsonMoveToTargetAction::Execute(Event /*event*/)
     if (_reached)
         return false;
 
+    // End the approach outside aggro range even if the next AI update comes late.
+    if (_waitForCombat && !target->IsInCombat() && target->IsCreature())
+    {
+        constexpr float ApproachBuffer = 6.0f;
+        float const stop = target->ToCreature()->GetAttackDistance(bot) + target->GetCombatReach() +
+                           bot->GetCombatReach() + ApproachBuffer;
+        if (dist3d <= stop + 1.0f || bot->isMoving())
+            return true;
+
+        G3D::Vector3 const goal(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ());
+        PathGenerator path(bot);
+        if (!path.CalculatePath(goal.x, goal.y, goal.z) || (path.GetPathType() & PATHFIND_NOPATH))
+            return true;
+
+        // Follow the ramp up to its first intersection with the stop radius. The
+        // target need not be in line of sight from the waiting point.
+        G3D::Vector3 end(bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ());
+        for (auto const& point : path.GetPath())
+        {
+            if ((point - goal).squaredLength() < stop * stop)
+            {
+                float const advance = (end - goal).length() - stop;
+                if (advance > 0.0f)
+                    end += (point - end).direction() * advance;
+
+                break;
+            }
+
+            end = point;
+        }
+
+        MoveTo(bot->GetMapId(), end.x, end.y, end.z, false, false, false, true,
+               MovementPriority::MOVEMENT_COMBAT);
+
+        return true;
+    }
+
     // Path to the unit's ACTUAL position with exact_waypoint=TRUE. This is the
     // crux: the default flags route MoveTo through SearchForBestPath, which DROPS
     // the destination Z and re-snaps to the SHORTEST-path surface -- from the floor
@@ -609,6 +793,104 @@ bool JsonMoveToTargetAction::Execute(Event /*event*/)
 }
 
 // ---------------------------------------------------------------------------
+// support_kite
+// ---------------------------------------------------------------------------
+void JsonSupportKiteAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _add = JsonKv(qual, "add");
+    _spell = JsonKv(qual, "spell");
+    _recover = JsonKv(qual, "recover");
+    _radius = std::strtof(JsonKv(qual, "radius").c_str(), nullptr);
+    _minHpPct = std::strtof(JsonKv(qual, "minhp").c_str(), nullptr);
+    _intervalMs = std::strtoul(JsonKv(qual, "interval").c_str(), nullptr, 10);
+    _lastCast = 0;
+}
+
+bool JsonSupportKiteAction::isUseful() { return !_add.empty() && !_spell.empty() && botAI->HasSpell(_spell); }
+
+bool JsonSupportKiteAction::Execute(Event /*event*/)
+{
+    uint32 const id = AI_VALUE2(uint32, "spell id", _spell);
+    SpellInfo const* info = id ? sSpellMgr->GetSpellInfo(id) : nullptr;
+    if (!info || !bot->HasSpell(id) || info->PowerType != bot->getPowerType())
+        return false;
+
+    // Only follow adds already held by a friendly tank. Never attack an add for resources.
+    std::vector<Unit*> pack;
+    GuidVector const& nearby = AI_VALUE(GuidVector, "nearest npcs");
+    for (ObjectGuid const& guid : nearby)
+    {
+        Unit* add = botAI->GetUnit(guid);
+        if (!add || !add->IsAlive() || add->GetHealthPct() < _minHpPct || !MatchesNameOrEntry(botAI, add, _add))
+            continue;
+
+        Unit* victim = add->GetVictim();
+        Player* tank = victim ? victim->ToPlayer() : nullptr;
+        if (tank && tank != bot && bot->IsInRaidWith(tank) && botAI->IsTank(tank))
+            pack.push_back(add);
+    }
+    if (pack.empty())
+        return false;
+
+    auto record = [&](char const* outcome)
+    {
+        if (RaidJsonMode::instance().IsTelemetryEnabled())
+            RaidCoordinatorMgr::instance().GetFor(bot).RecordActionOutcome("support_kite:" + _spell, outcome);
+    };
+
+    // Yield to the regular rotation to replenish power on the boss when the recovery spell is unavailable.
+    if (info->CalcPowerCost(bot, info->GetSchoolMask()) > int32(bot->GetPower(bot->getPowerType())))
+    {
+        if (!_recover.empty() && botAI->CastSpell(_recover, bot))
+        {
+            record("recover");
+            return true;
+        }
+        record("low_power");
+        return false;
+    }
+
+    Unit* center = nullptr;
+    size_t bestCount = 0;
+    float bestDistance = std::numeric_limits<float>::max();
+    for (Unit* candidate : pack)
+    {
+        size_t const count = std::count_if(pack.begin(), pack.end(),
+                                           [&](Unit* other) { return candidate->GetExactDist2d(other) <= _radius; });
+        float const distance = bot->GetExactDist2d(candidate);
+        if (count > bestCount || (count == bestCount && distance < bestDistance))
+        {
+            center = candidate;
+            bestCount = count;
+            bestDistance = distance;
+        }
+    }
+
+    uint32 const now = getMSTime();
+    if (bestDistance <= _radius && (!_lastCast || now - _lastCast >= _intervalMs) && botAI->CastSpell(_spell, bot))
+    {
+        _lastCast = now;
+        record("cast");
+        return true;
+    }
+
+    // Aim slightly ahead of the moving pack. Keep control between pulses so combat movement cannot drag us away.
+    constexpr auto priority = MovementPriority::MOVEMENT_COMBAT;
+    if (center && bestDistance > _radius * 0.4f && IsMovingAllowed() && !IsWaitingForLastMove(priority))
+    {
+        float const lead = center->isMoving() ? std::min(_radius * 0.5f, center->GetSpeed(MOVE_RUN) * 0.6f) : 0.0f;
+        float const x = center->GetPositionX() + lead * std::cos(center->GetOrientation());
+        float const y = center->GetPositionY() + lead * std::sin(center->GetOrientation());
+        float z = center->GetPositionZ();
+        bot->UpdateAllowedPositionZ(x, y, z);
+        if (MoveTo(bot->GetMapId(), x, y, z, false, false, false, false, priority, true, false, true))
+            record("follow");
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // snare_area
 // ---------------------------------------------------------------------------
 void JsonSnareAreaAction::Qualify(std::string const qual)
@@ -619,9 +901,21 @@ void JsonSnareAreaAction::Qualify(std::string const qual)
         _spells.push_back(s);
     _add = JsonKv(qual, "add");
     _boss = JsonKv(qual, "boss");
-    std::string t = JsonKv(qual, "target", "self");
-    _targetMode = (t == "nearest") ? 1 : (t == "leak") ? 2 : 0;
+    std::string const target = JsonKv(qual, "target", "self");
+    _targetMode = TargetMode::Self;
+    if (target == "nearest")
+        _targetMode = TargetMode::Nearest;
+    else if (target == "leak")
+        _targetMode = TargetMode::Leak;
+    else if (target == "loose")
+        _targetMode = TargetMode::Loose;
+    else if (target == "incoming")
+        _targetMode = TargetMode::Incoming;
+    else if (target == "cluster")
+        _targetMode = TargetMode::Cluster;
     _range = (float)std::atof(JsonKv(qual, "range", "0").c_str());
+    _maxHpPct = (float)std::atof(JsonKv(qual, "maxhp", "0").c_str());
+    _minHpPct = (float)std::atof(JsonKv(qual, "minhp", "0").c_str());
 }
 
 bool JsonSnareAreaAction::Execute(Event /*event*/)
@@ -634,13 +928,17 @@ bool JsonSnareAreaAction::Execute(Event /*event*/)
 
     Unit* castTarget = nullptr;
 
-    if (_targetMode == 0)  // self / ground-centered AoE: only fire if an add is near.
+    if (_targetMode == TargetMode::Self)
     {
         bool anyInRange = false;
         for (ObjectGuid const& guid : npcs)
         {
             Unit* unit = botAI->GetUnit(guid);
             if (!unit || !unit->IsAlive() || !MatchesNameOrEntry(botAI, unit, _add))
+                continue;
+            if (_maxHpPct > 0.0f && unit->GetHealthPct() > _maxHpPct)
+                continue;
+            if (_minHpPct > 0.0f && unit->GetHealthPct() < _minHpPct)
                 continue;
             if (_range <= 0.0f || bot->GetExactDist2d(unit) <= _range)
             {
@@ -652,13 +950,64 @@ bool JsonSnareAreaAction::Execute(Event /*event*/)
             return false;
         castTarget = bot;
     }
-    else  // nearest (1) / leak (2): pick a chow to cast on.
+    else if (_targetMode == TargetMode::Cluster)
     {
-        // leak measures from the boss (the chow nearest him is the one to stop);
-        // nearest measures from the bot. The reference unit is found by proximity,
-        // so it works even when no one threatens the boss.
+        Unit* bossRef = bot;
+        if (!_boss.empty())
+        {
+            for (ObjectGuid const& guid : npcs)
+            {
+                Unit* unit = botAI->GetUnit(guid);
+                if (unit && unit->IsAlive() && MatchesNameOrEntry(botAI, unit, _boss))
+                {
+                    bossRef = unit;
+                    break;
+                }
+            }
+        }
+
+        std::vector<Unit*> candidates;
+        for (ObjectGuid const& guid : npcs)
+        {
+            Unit* unit = botAI->GetUnit(guid);
+            if (!unit || !unit->IsAlive() || !MatchesNameOrEntry(botAI, unit, _add))
+                continue;
+            if (_maxHpPct > 0.0f && unit->GetHealthPct() > _maxHpPct)
+                continue;
+            if (_minHpPct > 0.0f && unit->GetHealthPct() < _minHpPct)
+                continue;
+            if (_range > 0.0f && bot->GetExactDist2d(unit) > _range)
+                continue;
+            candidates.push_back(unit);
+        }
+        if (candidates.empty())
+            return false;
+
+        Unit* best = nullptr;
+        uint32 bestNeighbors = 0;
+        float bestDist = std::numeric_limits<float>::max();
+        for (Unit* cand : candidates)
+        {
+            uint32 neighbors = 0;
+            for (Unit* other : candidates)
+                if (cand->GetExactDist2d(other) <= 10.0f)
+                    ++neighbors;
+            float dist = bossRef->GetExactDist2d(cand);
+            if (!best || neighbors > bestNeighbors || (neighbors == bestNeighbors && dist < bestDist))
+            {
+                best = cand;
+                bestNeighbors = neighbors;
+                bestDist = dist;
+            }
+        }
+        castTarget = best;
+    }
+    else
+    {
+        bool const incoming = _targetMode == TargetMode::Incoming;
+        bool const intercept = incoming || _targetMode == TargetMode::Leak || _targetMode == TargetMode::Loose;
         Unit* ref = bot;
-        if (_targetMode == 2)
+        if (intercept)
         {
             ref = nullptr;
             for (ObjectGuid const& guid : npcs)
@@ -674,25 +1023,89 @@ bool JsonSnareAreaAction::Execute(Event /*event*/)
                 return false;
         }
 
-        Unit* best = nullptr;
-        float bestDist = std::numeric_limits<float>::max();
+        struct Cand
+        {
+            Unit* unit;
+            uint8 tier;  // 0 = targeting boss (fresh leak!), 1 = targeting non-tank/non-self, 2 = already held by tank or self
+            float dist;
+        };
+        std::vector<Cand> cands;
         for (ObjectGuid const& guid : npcs)
         {
             Unit* unit = botAI->GetUnit(guid);
             if (!unit || !unit->IsAlive() || !MatchesNameOrEntry(botAI, unit, _add))
                 continue;
-            float dist = ref->GetExactDist2d(unit);
+            if (_maxHpPct > 0.0f && unit->GetHealthPct() > _maxHpPct)
+                continue;
+            if (_minHpPct > 0.0f && unit->GetHealthPct() < _minHpPct)
+                continue;
+            float const dist = incoming ? bot->GetExactDist2d(unit) : ref->GetExactDist2d(unit);
             if (_range > 0.0f && dist > _range)
                 continue;
-            if (dist < bestDist)
+            uint8 tier = 1;
+            if (intercept)
             {
-                bestDist = dist;
-                best = unit;
+                Unit* v = unit->GetVictim();
+                if (!v || v == ref)
+                    tier = 0;  // untagged / running straight at boss
+                else if (v == bot)
+                    tier = 2;  // already held by this kiter
+                else
+                {
+                    Player* vp = v->ToPlayer();
+                    if (vp && botAI->IsTank(vp))
+                        tier = 2;  // already held by a tank
+                }
             }
+            if ((incoming && tier != 0) || (_targetMode == TargetMode::Loose && tier == 2))
+                continue;
+            cands.push_back({unit, tier, dist});
         }
-        if (!best)
+        if (cands.empty())
             return false;
-        castTarget = best;
+
+        std::sort(cands.begin(), cands.end(), [](Cand const& a, Cand const& b) {
+            if (a.tier != b.tier)
+                return a.tier < b.tier;
+            return a.dist < b.dist;
+        });
+
+        // Try candidates in priority order so an out-of-range add on the far side of the room
+        // never blocks intercepting an untanked leak right in front of this bot.
+        for (Cand const& c : cands)
+        {
+            if (incoming)
+            {
+                // Reserve just this target while the projectile is in flight. Release immediately on failure.
+                auto& coord = RaidCoordinatorMgr::instance().GetFor(bot);
+                std::string const slot = "incoming:" + std::to_string(c.unit->GetGUID().GetCounter());
+                if (!coord.TryClaimSlot(slot, bot->GetGUID(), 1000u, 1, bot->GetName(), _add))
+                    continue;
+                for (std::string const& spell : _spells)
+                {
+                    if (botAI->CastSpell(spell, c.unit))
+                    {
+                        if (RaidJsonMode::instance().IsTelemetryEnabled())
+                            coord.RecordActionOutcome("snare_area:incoming", bot->GetName());
+                        return true;
+                    }
+                }
+                coord.ReleaseSlot(slot, bot->GetGUID());
+                continue;
+            }
+            for (std::string const& spell : _spells)
+                if (botAI->CastSpell(spell, c.unit))
+                {
+                    if (intercept && RaidJsonMode::instance().IsTelemetryEnabled())
+                    {
+                        char const* key = _targetMode == TargetMode::Loose ? "snare_area:loose" : "snare_area:leak";
+                        constexpr std::array outcomes = {"untagged_or_boss", "other", "tank_or_self"};
+                        RaidCoordinatorMgr::instance().GetFor(bot).RecordActionOutcome(key, outcomes[c.tier]);
+                    }
+                    return true;
+                }
+        }
+        return false;
     }
 
     // Try each listed spell in order; the first the bot knows and has off cooldown
@@ -1048,8 +1461,9 @@ static Unit* ActFindBoss(PlayerbotAI* botAI, AiObjectContext* context, std::stri
 }
 
 static Unit* ActFindLowestGroupMember(PlayerbotAI* botAI, AiObjectContext* context, bool tanksOnly,
-                                      std::string const& aura = "", bool auraPresent = true)
+                                      std::string const& aura = "", bool auraPresent = true, float maxRange = 0.0f)
 {
+    Player* bot = botAI->GetBot();
     GuidVector members = AI_VALUE(GuidVector, "group members");
     Unit* best = nullptr;
     float bestHp = 101.0f;
@@ -1057,6 +1471,8 @@ static Unit* ActFindLowestGroupMember(PlayerbotAI* botAI, AiObjectContext* conte
     {
         Unit* u = botAI->GetUnit(g);
         if (!u || !u->IsAlive())
+            continue;
+        if (maxRange > 0.0f && u != bot && bot->GetExactDist2d(u) > maxRange)
             continue;
         if (tanksOnly)
         {
@@ -1231,6 +1647,7 @@ void JsonCoordinatedCdAction::Qualify(std::string const qual)
     _targetMode = JsonKv(qual, "target", "self");
     _durationMs = (uint32)std::strtoul(JsonKv(qual, "dur", "10000").c_str(), nullptr, 10);
     _gapMs = (uint32)std::strtoul(JsonKv(qual, "gap", "8000").c_str(), nullptr, 10);
+    _autoCancelMs = std::strtoul(JsonKv(qual, "cancel", "0").c_str(), nullptr, 10);
     _callout = JsonKv(qual, "callout");
 }
 
@@ -1266,9 +1683,9 @@ bool JsonCoordinatedCdAction::Execute(Event /*event*/)
     if (_targetMode == "maintank")
         targetUnit = AI_VALUE(Unit*, "main tank");
     else if (_targetMode == "lowest_tank")
-        targetUnit = ActFindLowestGroupMember(botAI, context, true);
+        targetUnit = ActFindLowestGroupMember(botAI, context, true, "", true, 40.0f);
     else if (_targetMode == "lowest_raid")
-        targetUnit = ActFindLowestGroupMember(botAI, context, false);
+        targetUnit = ActFindLowestGroupMember(botAI, context, false, "", true, 40.0f);
 
     if (!targetUnit || !targetUnit->IsAlive())
     {
@@ -1323,6 +1740,33 @@ bool JsonCoordinatedCdAction::Execute(Event /*event*/)
             coord.RecordActionOutcome(actKey, "ok");
             if (!_callout.empty())
                 coord.AnnounceCallout(bot, "cd:" + _channel, _callout);
+
+            // Mirror the client cancel-aura restrictions. Never remove another player's buff.
+            if (_autoCancelMs && targetUnit == bot)
+            {
+                uint32 const id = context->GetValue<uint32>("spell id", spell)->Get();
+                ObjectGuid const guid = bot->GetGUID();
+                uint32 const epoch = RaidJsonMode::instance().PullEpoch();
+                bot->m_Events.AddEventAtOffset([guid, id, epoch, actKey]()
+                {
+                    Player* player = ObjectAccessor::FindPlayer(guid);
+                    if (!player || !player->IsInWorld() || RaidJsonMode::instance().PullEpoch() != epoch)
+                        return;
+
+                    Aura const* aura = player->GetOwnedAura(id, guid);
+                    SpellInfo const* info = aura ? aura->GetSpellInfo() : nullptr;
+                    if (!info || !info->IsPositive() || info->IsPassive() || info->IsChanneled() ||
+                        info->HasAttribute(SPELL_ATTR0_NO_AURA_CANCEL))
+                    {
+                        RaidCoordinatorMgr::instance().GetFor(player).RecordActionOutcome(actKey, "cancel_skipped");
+                        return;
+                    }
+
+                    RaidCoordinatorMgr::instance().GetFor(player).RecordActionOutcome(actKey, "cancel");
+                    player->RemoveOwnedAura(id, guid, 0, AURA_REMOVE_BY_CANCEL);
+                }, Milliseconds(_autoCancelMs));
+            }
+
             return true;
         }
 
@@ -1357,6 +1801,35 @@ Unit* JsonCastOnUnitAction::ResolveTarget()
 {
     if (_targetSpec == "self")
         return bot;
+    if (_targetSpec == "controlled_teammate")
+    {
+        RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
+        Player* nearest = nullptr;
+        float bestDistance = std::numeric_limits<float>::max();
+        for (ObjectGuid const& guid : AI_VALUE(GuidVector, "group members"))
+        {
+            Unit* unit = botAI->GetUnit(guid);
+            if (!GroupControl::IsControlledTeammate(bot, unit) || !unit->IsAlive() || !bot->IsInMap(unit) ||
+                GroupControl::IsCovered(unit))
+                continue;
+
+            float const distance = bot->GetDistance(unit);
+            if (distance >= bestDistance || (_maxRange > 0.0f && distance > _maxRange) ||
+                (!_aura.empty() && botAI->HasAura(_aura, unit) != _auraPresent))
+                continue;
+
+            if (!_claimSlot.empty() && !coord.IsSlotAvailable(_claimSlot + ":" + unit->GetName(), bot->GetGUID(), 1))
+                continue;
+
+            if (!bot->IsWithinLOSInMap(unit))
+                continue;
+
+            nearest = unit->ToPlayer();
+            bestDistance = distance;
+        }
+
+        return nearest;
+    }
     if (_targetSpec == "maintank")
         return AI_VALUE(Unit*, "main tank");
     if (_targetSpec == "offtank")
@@ -1372,9 +1845,9 @@ Unit* JsonCastOnUnitAction::ResolveTarget()
         return nullptr;
     }
     if (_targetSpec == "lowest_tank")
-        return ActFindLowestGroupMember(botAI, context, true, _aura, _auraPresent);
+        return ActFindLowestGroupMember(botAI, context, true, _aura, _auraPresent, _maxRange);
     if (_targetSpec == "lowest_raid" || _targetSpec == "debuffed")
-        return ActFindLowestGroupMember(botAI, context, false, _aura, _auraPresent);
+        return ActFindLowestGroupMember(botAI, context, false, _aura, _auraPresent, _maxRange);
     if (_targetSpec == "lowest_mana_healer")
     {
         Unit* best = nullptr;
@@ -1571,6 +2044,13 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
         return false;
     }
 
+    // An inactive boss can still have a victim. Don't claim a rescue slot or chase it through an add phase.
+    if (_targetSpec == "boss" && !bot->IsValidAttackTarget(target))
+    {
+        coord.RecordActionOutcome(actKey, "not_attackable");
+        return false;
+    }
+
     // Hold the tick if we are already channeling/casting one of our target spells (e.g. 2s Rebirth)
     if (Spell* cur = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL))
     {
@@ -1582,7 +2062,9 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
         }
     }
 
-    if (!_claimSlot.empty())
+    bool const controlling = _targetSpec == "controlled_teammate";
+    std::string const controlKey = controlling && !_claimSlot.empty() ? _claimSlot + ":" + target->GetName() : "";
+    if (!_claimSlot.empty() && !controlling)
     {
         // Never steal a shared claim slot (e.g. Battle Rez / Hand of Freedom / Taunt)
         // if ALL candidate spells are currently on cooldown for this bot!
@@ -1637,6 +2119,24 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
         if (!botAI->HasSpell(sp))
             continue;
 
+        uint32 controlTtl = _claimTtlMs;
+        if (controlling)
+        {
+            uint32 const id = AI_VALUE2(uint32, "spell id", sp);
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(id);
+            if (!info || !GroupControl::IsControlSpell(*info) || bot->GetSpellHistory()->HasCooldown(id))
+                continue;
+
+            float const range = info->GetMaxRange(false, bot);
+            if (range > 0.0f && !bot->IsWithinCombatRange(target, range))
+            {
+                lastReject = "out_of_range";
+                continue;
+            }
+
+            controlTtl = std::max(controlTtl, info->CalcCastTime(bot));
+        }
+
         // Druids in Cat/Bear/Moonkin/Travel form cannot cast Rebirth; drop non-Tree shapeshift first!
         if (wantDead && bot->GetShapeshiftForm() != FORM_NONE && !bot->HasAura(33891))
             bot->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
@@ -1658,6 +2158,10 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
         }
         if (botAI->CastSpell(sp, target))
         {
+            // Map updates are serial. A failed short-range stun must not lock out a mage's sheep.
+            if (!controlKey.empty())
+                coord.TryClaimSlot(controlKey, bot->GetGUID(), controlTtl, 1, bot->GetName(), sp);
+
             coord.RecordActionOutcome(actKey, "ok");
             return true;
         }

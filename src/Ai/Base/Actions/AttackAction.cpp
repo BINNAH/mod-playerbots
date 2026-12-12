@@ -7,6 +7,7 @@
 #include "AttackAction.h"
 #include "CreatureAI.h"
 #include "Event.h"
+#include "GroupControl.h"
 #include "LastMovementValue.h"
 #include "LootObjectStack.h"
 #include "PlayerbotAI.h"
@@ -74,6 +75,9 @@ bool AttackAction::Attack(Unit* target, bool /*with_pet*/ /*true*/)
 
         return false;
     }
+
+    if (GroupControl::IsControlledTeammate(bot, target))
+        return false;
 
     if (bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE ||
         bot->HasUnitState(UNIT_STATE_IN_FLIGHT))

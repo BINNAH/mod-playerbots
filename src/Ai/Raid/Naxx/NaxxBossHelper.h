@@ -1526,17 +1526,13 @@ public:
     ThaddiusBossHelper(PlayerbotAI* botAI) : AiObject(botAI) {}
     bool UpdateBossAI()
     {
-        if (!bot->IsInCombat())
-            Reset();
-
-        if (_unit && (!_unit->IsInWorld() || !_unit->IsAlive()))
-            Reset();
-
-        if (!_unit)
+        // The trigger can survive a wipe or instance change without ticking out of combat.
+        // Resolve all three creatures from this pull's threat list before reading their state.
+        _unit = AI_VALUE2(Unit*, "find target", "thaddius");
+        if (!_unit || !_unit->IsAlive() || !_unit->IsInCombat())
         {
-            _unit = AI_VALUE2(Unit*, "find target", "thaddius");
-            if (!_unit)
-                return false;
+            Reset();
+            return false;
         }
         feugen = AI_VALUE2(Unit*, "find target", "feugen");
         stalagg = AI_VALUE2(Unit*, "find target", "stalagg");

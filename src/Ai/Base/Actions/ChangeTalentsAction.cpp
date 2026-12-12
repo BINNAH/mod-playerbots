@@ -14,6 +14,7 @@
 #include "PlayerbotFactory.h"
 #include "PlayerbotRepository.h"
 #include "RandomPlayerbotMgr.h"
+#include "SpecGear.h"
 
 bool ChangeTalentsAction::Execute(Event event)
 {
@@ -25,6 +26,7 @@ bool ChangeTalentsAction::Execute(Event event)
         LOG_INFO("playerbots", "Custom Glyph Flag set to OFF");
     }
     std::string param = event.getParam();
+    SpecGear::Snapshot const previous = SpecGear::Capture(bot);
 
     std::ostringstream out;
 
@@ -90,6 +92,9 @@ bool ChangeTalentsAction::Execute(Event event)
         out << chat->FormatClass(bot, tab) << "\n";
         out << TalentsHelp();
     }
+
+    if (!SpecGear::Switch(bot, previous))
+        out << " Gear change failed. Check free bag space and missing saved items.";
 
     // ResetStrategies above rebuilds the live strategies from the new spec, but
     // never persists them; on relog PlayerbotRepository::Load reapplies the stale

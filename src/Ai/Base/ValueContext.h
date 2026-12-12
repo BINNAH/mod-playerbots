@@ -64,6 +64,7 @@
 #include "NewPlayerNearbyValue.h"
 #include "NewRpgQuestGiverValue.h"
 #include "OutfitListValue.h"
+#include "SpecGearValue.h"
 #include "PartyMemberSnaredTargetValue.h"
 #include "PartyMemberToDispel.h"
 #include "PartyMemberToBattleRez.h"
@@ -238,6 +239,7 @@ public:
         creators["aoe count"] = &ValueContext::aoe_count;
         creators["aoe position"] = &ValueContext::aoe_position;
         creators["outfit list"] = &ValueContext::outfit_list_value;
+        creators["spec gear"] = &ValueContext::spec_gear_value;
 
         creators["random bot update"] = &ValueContext::random_bot_update_value;
         creators["nearest non bot players"] = &ValueContext::nearest_non_bot_players;
@@ -503,6 +505,7 @@ private:
     static UntypedValue* aoe_count(PlayerbotAI* botAI) { return new AoeCountValue(botAI); }
     static UntypedValue* aoe_position(PlayerbotAI* botAI) { return new AoePositionValue(botAI); }
     static UntypedValue* outfit_list_value(PlayerbotAI* botAI) { return new OutfitListValue(botAI); }
+    static UntypedValue* spec_gear_value(PlayerbotAI* botAI) { return new SpecGearValue(botAI); }
     static UntypedValue* random_bot_update_value(PlayerbotAI* botAI) { return new RandomBotUpdateValue(botAI); }
     static UntypedValue* nearest_non_bot_players(PlayerbotAI* botAI) { return new NearestNonBotPlayersValue(botAI); }
     static UntypedValue* skip_spells_list_value(PlayerbotAI* botAI) { return new SkipSpellsListValue(botAI); }
