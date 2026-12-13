@@ -1,10 +1,14 @@
 #include "JsonStrategyTriggers.h"
 
+#include "AuraNameIndex.h"
 #include "JsonStrategyLoader.h"
 #include "JsonStrategyShapeUtil.h"
 #include "Playerbots.h"
 #include "RaidCoordinator.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 #include "Timer.h"
+#include "Util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -162,13 +166,53 @@ static bool RoleSplitMatches(Player* bot, std::string const& role, std::string c
     return ((myRank * parts) / count) + 1 == idx;
 }
 
+bool JsonDutyHolder(Player* bot, std::string const& role, int post, int posts)
+{
+    Group* group = bot->GetGroup();
+    if (!group)
+        return false;
+
+    std::vector<bool> alive;
+    int rank = -1;
+    for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+    {
+        Player* member = ref->GetSource();
+        if (!member || !member->IsInMap(bot))
+            continue;
+
+        PlayerbotAI* ai = GET_PLAYERBOT_AI(member);
+        if (!ai || !RoleMatches(ai, member, role))
+            continue;
+
+        if (member == bot)
+            rank = int(alive.size());
+
+        alive.push_back(member->IsAlive());
+    }
+
+    if (rank < 0 || RaidExecution::Holder(alive, post, posts) != rank)
+        return false;
+
+    RaidTrace::Note(rank < posts ? "duty" : "relief", role, {}, nullptr, post, posts, rank);
+    return true;
+}
+
 static bool MatchesNameOrEntry(PlayerbotAI* botAI, Unit* unit, std::string const& token)
 {
     if (token.empty())
         return false;
     if (IsAllDigits(token))
         return unit->GetEntry() == (uint32)std::strtoul(token.c_str(), nullptr, 10);
-    return botAI->EqualLowercaseName(unit->GetName(), token);
+    return unit->GetName().size() == token.size() && botAI->EqualLowercaseName(unit->GetName(), token);
+}
+
+static GuidVector NearbyAdds(AiObjectContext* context, std::vector<std::string> const& tokens)
+{
+    // Use one qualified search where possible. Multiple tokens share the original ordered scan.
+    if (tokens.size() == 1 && !tokens.front().empty())
+        return AI_VALUE2(GuidVector, "nearest npcs", tokens.front());
+
+    return AI_VALUE(GuidVector, "nearest npcs");
 }
 
 static Unit* FindNearbyNamed(PlayerbotAI* botAI, GuidVector const& npcs, std::string const& token)
@@ -184,6 +228,18 @@ static Unit* FindNearbyNamed(PlayerbotAI* botAI, GuidVector const& npcs, std::st
     return nullptr;
 }
 
+static Unit* FindNearbyNamed(PlayerbotAI* botAI, AiObjectContext* context, std::string const& token)
+{
+    if (token.empty())
+        return nullptr;
+
+    for (ObjectGuid const& guid : AI_VALUE2(GuidVector, "nearest npcs", token))
+        if (Unit* unit = botAI->GetUnit(guid); unit && unit->IsAlive())
+            return unit;
+
+    return nullptr;
+}
+
 static Unit* FindBossUnit(PlayerbotAI* botAI, AiObjectContext* context, std::string const& boss, bool nearestDetect)
 {
     std::string query = boss;
@@ -195,7 +251,7 @@ static Unit* FindBossUnit(PlayerbotAI* botAI, AiObjectContext* context, std::str
             return AI_VALUE(Unit*, "boss target");
     }
     if (nearestDetect)
-        return FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), query);
+        return FindNearbyNamed(botAI, context, query);
     return AI_VALUE2(Unit*, "find target", query);
 }
 
@@ -302,6 +358,7 @@ void JsonEncounterActiveTrigger::Qualify(std::string const qual)
     _hpAbove = 0.0f;
     _checkHpBelow = false;
     _checkHpAbove = false;
+    _attackable = std::atoi(JsonKv(qual, "attackable", "-1").c_str());
     _checkBossVictim = false;
     _requireBossVictim = false;
     _elapsedBelowMs = -1;
@@ -379,6 +436,12 @@ bool JsonEncounterActiveTrigger::IsActive()
         return false;
 
     Unit* bossUnit = FindBossUnit(botAI, context, _boss, _nearestDetect);
+    // A nearby scan can miss the engaged boss on another elevation. For an explicit
+    // activation gate, also accept the same known opponent the movement action can resolve.
+    if (!bossUnit && _nearestDetect && _attackable == 1 &&
+        IEquals(RaidJsonMode::instance().EngagedBoss(bot->GetGUID()), _boss))
+        bossUnit = FindBossUnit(botAI, context, _boss, false);
+
     if (!bossUnit)
         return false;
 
@@ -409,6 +472,9 @@ bool JsonEncounterActiveTrigger::IsActive()
         return false;
     if (_checkHpAbove && bossUnit->GetHealthPct() < _hpAbove)
         return false;
+    if (_attackable >= 0 && bossUnit->isTargetableForAttack(true, bot) != (_attackable != 0))
+        return false;
+
     if (_checkBossVictim)
     {
         bool isVictim = (bossUnit->GetVictim() == bot);
@@ -497,7 +563,7 @@ bool JsonAddsNearTrigger::IsActive()
     if (!ClassMatches(bot, _klass))
         return false;
 
-    GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
+    GuidVector npcs = _ofBoss ? AI_VALUE(GuidVector, "nearest npcs") : NearbyAdds(context, _addTokens);
 
     WorldObject* ref = bot;
     if (_ofBoss)
@@ -558,7 +624,7 @@ bool JsonAggroByTrigger::IsActive()
     if (!ClassMatches(bot, _klass))
         return false;
 
-    GuidVector npcs = AI_VALUE(GuidVector, "nearest npcs");
+    GuidVector npcs = NearbyAdds(context, _addTokens);
 
     uint32 found = 0;
     for (ObjectGuid const& guid : npcs)
@@ -623,6 +689,7 @@ void JsonTargetHpAheadTrigger::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
     _otherTokens = JsonSplit(JsonKv(qual, "others"), ',');
+    _membersOnly = JsonKv(qual, "members") == "1";
     _below = (float)std::atof(JsonKv(qual, "below", "100").c_str());
     _margin = (float)std::atof(JsonKv(qual, "margin", "0").c_str());
 }
@@ -634,6 +701,10 @@ bool JsonTargetHpAheadTrigger::IsActive()
 
     Unit* target = AI_VALUE(Unit*, "current target");
     if (!target)
+        return false;
+
+    if (_membersOnly && std::none_of(_otherTokens.begin(), _otherTokens.end(), [&](std::string const& token)
+                                     { return MatchesNameOrEntry(botAI, target, token); }))
         return false;
 
     float myHp = target->GetHealthPct();
@@ -719,7 +790,7 @@ bool JsonManualEngageTrigger::IsActive()
 
     if (!_add.empty())
     {
-        Unit* a = FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), _add);
+        Unit* a = FindNearbyNamed(botAI, context, _add);
         if (!a)
             return false;
         if (_range > 0.0f && bot->GetExactDist2d(a) > _range)
@@ -846,6 +917,16 @@ bool JsonBossHpTrigger::IsActive()
 // ---------------------------------------------------------------------------
 // unit_aura
 // ---------------------------------------------------------------------------
+static std::vector<uint32> NamedAuraIds(std::string const& name)
+{
+    std::wstring key;
+    if (!Utf8toWStr(name, key))
+        return {};
+
+    wstrToLower(key);
+    return AuraNameIndex::Find(key).SpellIds;
+}
+
 void JsonUnitAuraTrigger::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
@@ -855,6 +936,7 @@ void JsonUnitAuraTrigger::Qualify(std::string const qual)
     _aura = JsonKv(qual, "aura");
     _auraIsId = IsAllDigits(_aura);
     _auraId = _auraIsId ? (uint32)std::strtoul(_aura.c_str(), nullptr, 10) : 0;
+    _namedAuraIds = _auraIsId || _aura.empty() ? std::vector<uint32>{} : NamedAuraIds(_aura);
     _present = (JsonKv(qual, "present", "1") != "0");
     _minStacks = (uint32)std::strtoul(JsonKv(qual, "stacks", "1").c_str(), nullptr, 10);
     _split = JsonKv(qual, "split");
@@ -877,9 +959,11 @@ bool JsonUnitAuraTrigger::UnitMatchesAura(Unit* u) const
             if (a->GetStackAmount() >= _minStacks)
                 return true;
     }
-    else
+    // Most raid members have no matching application. Confirm candidates with the normal
+    // effect, ownership and stack checks, and keep the name lookup for unindexed spells.
+    else if (_namedAuraIds.empty() || std::ranges::any_of(_namedAuraIds, [u](uint32 id) { return u->HasAura(id); }))
     {
-        if (botAI->GetAura(_aura, u, false, false, (int)_minStacks))
+        if (botAI->GetAura(_aura, u, false, false, static_cast<int>(_minStacks)))
             return true;
     }
 
@@ -934,7 +1018,7 @@ bool JsonUnitAuraTrigger::IsActive()
     }
     else
     {
-        u = FindNearbyNamed(botAI, AI_VALUE(GuidVector, "nearest npcs"), _unitSpec);
+        u = FindNearbyNamed(botAI, context, _unitSpec);
         if (!u)
             u = AI_VALUE2(Unit*, "find target", _unitSpec);
     }
@@ -1098,8 +1182,7 @@ bool JsonAddAliveTrigger::IsActive()
     if (!ClassMatches(bot, _klass))
         return false;
 
-    GuidVector candidates = _threatDetect ? AI_VALUE(GuidVector, "attackers")
-                                          : AI_VALUE(GuidVector, "nearest npcs");
+    GuidVector candidates = _threatDetect ? AI_VALUE(GuidVector, "attackers") : NearbyAdds(context, _addTokens);
 
     Unit* bossUnit = nullptr;
     if ((_maxDistToBoss > 0.0f || _victimFilter != -1) && !_boss.empty())

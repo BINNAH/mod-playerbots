@@ -285,6 +285,7 @@ public:
     CastInnervateOnHealerAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "innervate") {}
 
     std::string const GetTargetName() override { return "healer low mana"; }
+    bool Execute(Event event) override;
     bool isPossible() override;
     std::vector<NextAction> getPrerequisites() override;
 };

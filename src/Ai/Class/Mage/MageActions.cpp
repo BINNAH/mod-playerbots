@@ -7,6 +7,8 @@
 #include "MageActions.h"
 #include "PlayerbotAIConfig.h"
 #include "Playerbots.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 #include "ServerFacade.h"
 #include "SharedDefines.h"
 #include "UseItemAction.h"
@@ -153,6 +155,12 @@ Unit* CastFocusMagicOnPartyAction::GetTarget()
 
 bool CastBlinkBackAction::Execute(Event event)
 {
+    if (auto* turn = RaidExecution::Turn::For(bot); turn && turn->BlocksSpacing(event.GetSource()))
+    {
+        RaidTrace::Note("guard", event.GetSource(), "station spacing");
+        return false;
+    }
+
     Unit* target = AI_VALUE(Unit*, "current target");
     if (!target)
         return false;

@@ -5,6 +5,8 @@
  */
 
 #include "DruidShapeshiftActions.h"
+
+#include "ArenaPillar.h"
 #include "Playerbots.h"
 
 bool CastBearFormAction::isUseful()
@@ -24,6 +26,24 @@ std::vector<NextAction> CastDireBearFormAction::getAlternatives()
 
 bool CastTravelFormAction::isUseful()
 {
+    if (bot->InArena())
+    {
+        auto const view = ArenaFocus::Observe(bot);
+        if (ArenaCover::Enabled(view))
+        {
+            bool const recovering = ArenaCover::NeedsAngle(bot, view);
+            bool const impaired = botAI->IsMovementImpaired(bot);
+            if ((!recovering && !(ArenaCover::SeekCover(bot, view) && view.Caster)) || bot->IsMounted() ||
+                bot->GetShapeshiftForm() == FORM_TRAVEL || bot->HasUnitState(UNIT_STATE_CONTROLLED) ||
+                bot->IsCharmed() || ArenaCover::Casting(bot) || bot->GetHealthPct() < (impaired ? 40.0f : 65.0f) ||
+                (!recovering && view.Partner && view.Partner->IsAlive() &&
+                 view.Partner->GetHealthPct() < (impaired ? 50.0f : 80.0f)))
+                return false;
+
+            return (impaired || bot->isMoving()) && CastBuffSpellAction::isUseful();
+        }
+    }
+
     bool firstmount = bot->GetLevel() >= 20;
 
     // useful if no mount or with wsg flag

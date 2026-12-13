@@ -2,6 +2,7 @@
 
 #include "Config.h"
 #include "Log.h"
+#include "RaidTactics.h"
 #include "json.hpp"
 
 #include <algorithm>
@@ -251,6 +252,8 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
             std::snprintf(ha, sizeof(ha), "|hpabove=%.2f", t["boss_hp_above"].get<float>());
             q += ha;
         }
+        if (t.contains("attackable"))
+            q += t.at("attackable").get<bool>() ? "|attackable=1" : "|attackable=0";
         if (t.contains("boss_victim"))
             q += std::string("|victim=") + (t["boss_victim"].get<bool>() ? "1" : "0");
         if (t.contains("encounter_elapsed_below_ms"))
@@ -455,6 +458,8 @@ static bool ResolveTrigger(json const& t, std::string const& fileBoss,
         q += std::string("|margin=") + buf;
         std::snprintf(buf, sizeof(buf), "%.4f", t.value("below", 100.0f));
         q += std::string("|below=") + buf;
+        if (t.value("members_only", false))
+            q += "|members=1";
         out = "json hpahead::" + q;
         return true;
     }
@@ -792,6 +797,17 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
         if (!bossFilter.empty() && !fileBoss.empty() && fileBoss != "*" && ToLower(fileBoss) != bossFilter)
             continue;
 
+        try
+        {
+            RaidTactics::Expand(j);
+        }
+        catch (std::exception const& e)
+        {
+            errors.push_back(fname + ": " + e.what());
+            LOG_ERROR("playerbots", "[RaidJson] {}: {}", fname, e.what());
+            continue;
+        }
+
         ++fileCount;
         if (!fileBoss.empty() && fileBoss != "*")
             bosses.insert(ToLower(fileBoss));  // a `.rjson pull <boss>` target
@@ -913,6 +929,27 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
                             continue;
                         }
                     }
+                    else if (shape == "relay")
+                    {
+                        try
+                        {
+                            RaidTactics::ValidateRelay(p);
+                        }
+                        catch (std::exception const& e)
+                        {
+                            errors.push_back(fname + ": relay " + e.what());
+                            continue;
+                        }
+                        act.name =
+                            "json relay::targets=" + JsonListToCsv(p["targets"]) + "|stacks=" + p["stacks"].dump();
+                        if (p.contains("stations"))
+                        {
+                            auto const& points = p["stations"];
+                            act.name += "|stations=" + points[0][0].dump() + "," + points[0][1].dump() + "," +
+                                        points[1][0].dump() + "," + points[1][1].dump() + "," + p["z"].dump();
+                        }
+                        act.name += "|lease=1";
+                    }
                     else if (shape == "stack_point")
                     {
                         float x = p.value("x", 0.0f);
@@ -930,6 +967,64 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
                         else
                             std::snprintf(buf, sizeof(buf), "%.4f,%.4f,%.4f,%d", x, y, radius, hold ? 1 : 0);
                         act.name = std::string("json stack::") + buf;
+                        if (p.contains("clockwise_around"))
+                        {
+                            auto const& pivot = p.at("clockwise_around");
+                            if (!p.contains("z") || !pivot.is_array() || pivot.size() != 2 ||
+                                !pivot[0].is_number() || !pivot[1].is_number())
+                            {
+                                errors.push_back(fname + ": clockwise_around needs [x,y] and explicit z");
+                                continue;
+                            }
+
+                            act.name += "|pivot=" + std::to_string(pivot[0].get<float>()) + "," +
+                                        std::to_string(pivot[1].get<float>());
+                        }
+                        if (p.value("defend", false))
+                        {
+                            int post = p.value("post", 0);
+                            int posts = p.value("posts", 0);
+                            auto const& trigger = ruleJson["trigger"];
+                            std::string role = trigger.value("role", "");
+                            if (hold || radius <= 0 || post < 0 || posts < post || posts > 40 ||
+                                ((post || posts) &&
+                                 (!post || role.empty() || trigger.contains("split") || trigger.contains("class") ||
+                                  trigger.value("shape", "") != "manual_engage")))
+                            {
+                                errors.push_back(fname + ": defend needs a positive radius, no hold and valid posts");
+                                continue;
+                            }
+
+                            if (post)
+                                act.name += "|post=" + std::to_string(post) + "|posts=" + std::to_string(posts) +
+                                            "|roster=" + role;
+
+                            if (p.contains("handoff"))
+                            {
+                                auto const& point = p.at("handoff");
+                                if (!p.contains("z") || !point.is_array() || point.size() != 3 ||
+                                    !std::all_of(point.begin(), point.end(),
+                                                 [](auto const& n) { return n.is_number(); }))
+                                {
+                                    errors.push_back(fname + ": handoff needs z and an alternate [x,y,z]");
+                                    continue;
+                                }
+
+                                act.name += "|peer=" + std::to_string(point[0].get<float>()) + "," +
+                                            std::to_string(point[1].get<float>()) + "," +
+                                            std::to_string(point[2].get<float>());
+                            }
+                            if (p.value("local_tank", false))
+                                act.name += "|local=1";
+
+                            act.name += "|defend=1|lease=1";
+                        }
+                        else if (p.contains("post") || p.contains("posts") || p.contains("handoff") ||
+                                 p.contains("local_tank"))
+                        {
+                            errors.push_back(fname + ": post and handoff require defend");
+                            continue;
+                        }
                     }
                     else if (shape == "spread")
                     {
@@ -1015,6 +1110,8 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
                             if (!ex.empty())
                                 q += "|exclude=" + ex;
                         }
+                        if (p.value("own", false))
+                            q += "|own=1|lease=1";
                         act.name = "json attackpick::" + q;
                     }
                     else if (shape == "move_to_target")
@@ -1070,6 +1167,8 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
                         if (p.value("wait_for_combat", false))
                             q += "|wait=1";
 
+                        if (p.value("cross_gap", false))
+                            q += "|gap=1|lease=1";
                         act.name = "json movetotarget::" + q;
                     }
                     else if (shape == "support_kite")
@@ -1229,7 +1328,8 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
                                 pattern += std::to_string(el.get<int>());
                             }
                         uint32 interval = p.value("interval", 0u);
-                        if (zones.empty() || pattern.empty() || interval == 0)
+                        bool const dynamic = p.contains("spread") && p.contains("cover_aura");
+                        if ((!dynamic && (zones.empty() || pattern.empty())) || interval == 0)
                         {
                             errors.push_back(fname + ": timed_safe_zone needs 'zones', 'pattern' and a non-zero 'interval'");
                             continue;
@@ -1243,6 +1343,40 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
                         std::snprintf(tail, sizeof(tail), "|z=%.4f|first=%u|interval=%u|hold=%d|tol=%.4f|cw=%d",
                                       z, firstAt, interval, hold ? 1 : 0, tol, castWhileMoving ? 1 : 0);
                         act.name = "json safezone::zones=" + zones + "|pattern=" + pattern + tail;
+                        if (p.contains("repeat_from"))
+                        {
+                            if (!p["repeat_from"].is_number_unsigned() || p["repeat_from"] >= p["pattern"].size())
+                            {
+                                errors.push_back(fname + ": repeat_from must index the pattern");
+                                continue;
+                            }
+                            act.name += "|repeat=" + p["repeat_from"].dump();
+                        }
+                        if (p.contains("cover_aura"))
+                        {
+                            if (!p["cover_aura"].is_string() || p["cover_aura"].get<std::string>().empty() ||
+                                p["cover_aura"].get<std::string>().find('|') != std::string::npos ||
+                                !p.contains("cover_offset") || !p["cover_offset"].is_number() ||
+                                p["cover_offset"] < 0.5 || p["cover_offset"] > 15)
+                            {
+                                errors.push_back(fname + ": invalid cover_aura or cover_offset");
+                                continue;
+                            }
+                            act.name += "|cover=" + p["cover_aura"].get<std::string>() +
+                                        "|offset=" + p["cover_offset"].dump() + "|source=" + fileBoss;
+                            if (dynamic)
+                            {
+                                if (!p["spread"].is_number() || p["spread"] < 1 || p["spread"] > 20 ||
+                                    !p.contains("count") || !p["count"].is_number_integer() || p["count"] < 1 ||
+                                    p["count"] > 40)
+                                {
+                                    errors.push_back(fname + ": invalid spread or blocker count");
+                                    continue;
+                                }
+                                act.name +=
+                                    "|spread=" + p["spread"].dump() + "|count=" + p["count"].dump() + "|lease=1";
+                            }
+                        }
                     }
                     else if (shape == "position_vs_boss")
                     {
@@ -1315,6 +1449,16 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
 
                         if (!callout.empty())
                             q += "|callout=" + callout;
+                        if (p.value("pressure", false))
+                        {
+                            if ((target != "self" && target != "lowest_mana_healer") || gap < 1000 ||
+                                (spells != "innervate" && spells != "mana tide totem" && spells != "hymn of hope"))
+                            {
+                                errors.push_back(fname + ": pressure needs one recovery spell, valid target and gap");
+                                continue;
+                            }
+                            q += "|pressure=1|lease=1";
+                        }
                         act.name = "json coordcd::" + q;
                     }
                     else if (shape == "cast_on_unit")
@@ -1368,6 +1512,19 @@ void RaidJsonRuleSet::LoadRules(std::string const& bossFilter)
                                         "|target=" + target + "|range=" + rbuf + "|ttl=" + std::to_string(ttl);
                         if (!boss.empty())
                             q += "|boss=" + boss;
+                        if (p.contains("protect_aura"))
+                        {
+                            std::string aura = p.at("protect_aura").get<std::string>();
+                            if (!p.value("sequence", false) || target != "boss" || aura.empty() ||
+                                aura.find('|') != std::string::npos)
+                            {
+                                errors.push_back(fname + ": protect_aura requires a sequenced boss command");
+                                continue;
+                            }
+                            q += "|protect=" + aura;
+                        }
+                        if (p.value("sequence", false))
+                            q += "|sequence=1|lease=1";
                         act.name = "json charmcast::" + q;
                     }
                     else if (shape == "park_add" || shape == "hold_target")

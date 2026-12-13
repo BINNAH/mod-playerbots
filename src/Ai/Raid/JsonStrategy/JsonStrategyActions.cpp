@@ -6,17 +6,26 @@
 #include "Creature.h"
 #include "DynamicObject.h"
 #include "GameObject.h"
+#include "GameObjectModel.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "GroupControl.h"
 #include "JsonStrategyLoader.h"  // RaidJsonMode (pull-epoch -- fresh-pull latch reset)
 #include "JsonStrategyShapeUtil.h"
+#include "JsonStrategyTriggers.h"
+#include "Map.h"
 #include "MotionMaster.h"
+#include "MoveSpline.h"
 #include "ObjectAccessor.h"
 #include "PathGenerator.h"
 #include "Playerbots.h"
 #include "RaidCoordinator.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
+#include "RaidRelay.h"
+#include "RaidRoute.h"
+#include "RaidStackObservation.h"
 #include "SpellAuras.h"
 #include "SpellHistory.h"
 #include "SpellInfo.h"
@@ -171,6 +180,9 @@ void JsonPositionVsBossAction::Qualify(std::string const qual)
 
 bool JsonPositionVsBossAction::Execute(Event /*event*/)
 {
+    if (auto* turn = RaidExecution::Turn::For(bot); turn && turn->Defending)
+        return false;
+
     if (!_valid)
         return false;
 
@@ -247,15 +259,129 @@ void JsonStackPointAction::Qualify(std::string const qual)
     y = py;
     distance = (parsed >= 3 && r > 0.0f) ? r : 5.0f;
     _hold = (parsed >= 4 && hold != 0);
+    _defend = JsonKv(qual, "defend") == "1";
+    _localTank = JsonKv(qual, "local") == "1";
+    _circle = std::sscanf(JsonKv(qual, "pivot").c_str(), "%f,%f", &_centerX, &_centerY) == 2;
+    _post = std::atoi(JsonKv(qual, "post").c_str());
+    _posts = std::atoi(JsonKv(qual, "posts").c_str());
+    _roster = JsonKv(qual, "roster");
+    _handoff = std::sscanf(JsonKv(qual, "peer").c_str(), "%f,%f,%f", &_peerX, &_peerY, &_peerZ) == 3;
     _hasZ = (parsed >= 5);
     _z = pz;
     _valid = true;
+}
+
+static void SharePointRoute(Player* bot, float x, float y, float z)
+{
+    auto* turn = RaidExecution::Turn::For(bot);
+    if (!turn || !bot->isMoving() || !bot->movespline || bot->movespline->Finalized())
+        return;
+
+    auto const end = bot->movespline->FinalDestination();
+    turn->ShareRoute(true, bot->Unit::IsFalling() || bot->HasUnitState(UNIT_STATE_LOST_CONTROL), end.x - x, end.y - y,
+                     end.z - z);
+}
+
+// Point movement waits for stationary casts. Yield a movement-interruptible rotation channel only
+// after the motion master accepted a switch across the pivot. Ordinary corrections can wait.
+static void YieldChannelForTransfer(Player* bot)
+{
+    auto* turn = RaidExecution::Turn::For(bot);
+    if (!turn || turn->Channel || !turn->ChannelName.empty() || !bot->IsMovementPreventedByCasting() ||
+        bot->HasUnitState(UNIT_STATE_NOT_MOVE | UNIT_STATE_LOST_CONTROL) || bot->Unit::IsFalling() ||
+        bot->GetVehicle() || bot->IsCharmed() || bot->GetCharmGUID() ||
+        bot->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+        return;
+
+    Spell* spell = bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+    if (!spell || spell->IsTriggered() || !spell->IsChannelActive())
+        return;
+
+    SpellInfo const* info = spell->GetSpellInfo();
+    if (!(info->ChannelInterruptFlags & AURA_INTERRUPT_FLAG_MOVE))
+        return;
+
+    auto const guid = spell->m_targets.GetUnitTargetGUID();
+    if (!guid || guid == bot->GetGUID())
+    {
+        if (!info->HasAura(SPELL_AURA_OBS_MOD_POWER))
+            return;
+    }
+    else
+    {
+        Unit* target = ObjectAccessor::GetUnit(*bot, guid);
+        if (!target || !bot->IsValidAttackTarget(target) ||
+            !(info->HasAura(SPELL_AURA_PERIODIC_DAMAGE) || info->HasAura(SPELL_AURA_PERIODIC_TRIGGER_SPELL)))
+            return;
+    }
+
+    bot->InterruptSpell(CURRENT_CHANNELED_SPELL);
 }
 
 bool JsonStackPointAction::Execute(Event event)
 {
     if (!_valid)
         return false;
+
+    float goalX = x;
+    float goalY = y;
+    float goalZ = _z;
+    if (_defend)
+    {
+        auto* turn = RaidExecution::Turn::For(bot);
+        if (!turn || turn->Defending || (_post && !JsonDutyHolder(bot, _roster, _post, _posts)))
+            return false;
+
+        uint32 epoch = RaidJsonMode::instance().PullEpoch();
+        if (_epoch != epoch)
+        {
+            _epoch = epoch;
+            _reached = _atPeer = false;
+        }
+
+        float home = bot->GetExactDist(x, y, _z);
+        if (home <= distance)
+            _reached = true;
+
+        if (_handoff && _reached)
+        {
+            float peer = bot->GetExactDist(_peerX, _peerY, _peerZ);
+            if (_atPeer ? RaidExecution::Crossed(peer, home, distance) : RaidExecution::Crossed(home, peer, distance))
+            {
+                _atPeer = !_atPeer;
+                RaidTrace::Note("handoff", _atPeer ? "peer" : "home");
+            }
+
+            if (_atPeer)
+            {
+                goalX = _peerX;
+                goalY = _peerY;
+                goalZ = _peerZ;
+            }
+        }
+
+        if (RaidTrace::Active())
+            RaidTrace::Note("station", "defend", {}, nullptr, int(goalX * 100), int(goalY * 100), int(goalZ * 100));
+
+        turn->Defending = true;
+        turn->LocalTank = _localTank && botAI->IsTank(bot);
+        turn->X = goalX;
+        turn->Y = goalY;
+        turn->Radius = distance;
+    }
+
+    using Result = RaidStackObservation::Result;
+    auto observe = RaidStackObservation::observer.load();
+    MovementObservation movement(observe ? this : nullptr);
+    auto finish = [&](Result result, bool handled)
+    {
+        if (!handled && result == Result::AlreadyInside)
+            RaidTrace::Note("satisfied", "inside");
+
+        if (observe)
+            observe(bot, {goalX, goalY, goalZ, distance, _hasZ, _hold, result, movement.dispatch});
+        return handled;
+    };
 
     // Explicit anchor z (an ELEVATED spot, e.g. Thaddius's add platforms): move in
     // 3D. MoveInsideAction yields on 2D distance at the bot's CURRENT z, so a bot on
@@ -264,24 +390,52 @@ bool JsonStackPointAction::Execute(Event event)
     // ramp, same as the C++ ThaddiusAttackNearestPetAction's MoveTo(tankPosZ)).
     if (_hasZ)
     {
-        if (bot->GetExactDist(x, y, _z) > distance)
+        if (bot->GetExactDist(goalX, goalY, goalZ) > distance)
         {
-            // A duplicate destination still has an active spline. Don't stop midway to cast.
-            if (MoveTo(bot->GetMapId(), x, y, _z, false, false, false, false, MovementPriority::MOVEMENT_COMBAT) ||
-                bot->isMoving())
-                return true;
+            // Duplicate requests can also mean the core is still waiting for a cast to end.
+            float nextX = goalX;
+            float nextY = goalY;
+            bool crossing = false;
+            if (_circle)
+            {
+                // Route via the perpendicular on the clockwise side when changing opposing posts.
+                float const dx = goalX - _centerX;
+                float const dy = goalY - _centerY;
+                float const along = (bot->GetPositionX() - _centerX) * dx + (bot->GetPositionY() - _centerY) * dy;
+                if (along < -0.25f * (dx * dx + dy * dy))
+                {
+                    crossing = true;
+                    nextX = _centerX - dy * 0.65f;
+                    nextY = _centerY + dx * 0.65f;
+                }
+            }
+
+            bool const issued = MoveTo(bot->GetMapId(), nextX, nextY, goalZ, false, false, false, _circle,
+                                       MovementPriority::MOVEMENT_COMBAT, _circle, false, _circle);
+            if (_defend && !_hold)
+            {
+                if (issued && crossing)
+                    YieldChannelForTransfer(bot);
+                SharePointRoute(bot, nextX, nextY, goalZ);
+            }
+
+            if (issued)
+                return finish(Result::MoveTrue, true);
+            if (bot->isMoving())
+                return finish(Result::MovingOnly, true);
+            return finish(Result::MoveFalse, _hold);
         }
 
-        return _hold;
+        return finish(Result::AlreadyInside, _hold);
     }
 
     // MoveInsideAction returns true while still pathing to the point, false once
     // within `distance`. When parked, hold=1 keeps owning the tick (stand still)
     // so the bot doesn't fall through to generic combat and run off to the boss;
     // hold=0 yields so a lower-priority action can run.
-    if (MoveInsideAction::Execute(event))
-        return true;
-    return _hold;
+    bool moved = MoveInsideAction::Execute(event);
+    Result result = moved ? Result::MoveTrue : Result::MoveFalse;
+    return finish(movement.dispatch.reason ? result : Result::AlreadyInside, moved || _hold);
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +626,1198 @@ bool JsonOrbitPointAction::KitePack()
     return bot->isMoving();
 }
 
+void JsonRelayAction::Qualify(std::string const qual)
+{
+    Qualified::Qualify(qual);
+    _names = JsonSplit(JsonKv(qual, "targets"), ',');
+    _limit = std::atoi(JsonKv(qual, "stacks").c_str());
+    if (_names.size() == 4 && std::sscanf(JsonKv(qual, "stations").c_str(), "%f,%f,%f,%f,%f", &_watchX[0], &_watchY[0],
+                                          &_watchX[1], &_watchY[1], &_watchZ) != 5)
+        _limit = 0;
+}
+
+namespace
+{
+using Relay = RaidCoordinator::Relay;
+
+void ObserveSharedCast(Unit* source, Relay::SharedCast& slot, uint32 now)
+{
+    Spell* cast = source ? source->GetCurrentSpell(CURRENT_GENERIC_SPELL) : nullptr;
+    SpellInfo const* info = cast ? cast->GetSpellInfo() : nullptr;
+    if (!info || !info->HasAttribute(SPELL_ATTR0_CU_SHARE_DAMAGE) || !cast->m_targets.HasDst())
+    {
+        slot.Active = false;
+        return;
+    }
+
+    if (slot.Active && slot.Spell == info->Id)
+        return;
+
+    auto const* dest = cast->m_targets.GetDstPos();
+    slot.X = dest->GetPositionX();
+    slot.Y = dest->GetPositionY();
+    slot.Z = dest->GetPositionZ();
+    slot.Radius = info->GetEffect(EFFECT_0).CalcRadius(source);
+    slot.Active = true;
+    slot.Period = slot.Spell == info->Id ? now - slot.Last : 0;
+    slot.Spell = info->Id;
+    slot.Last = now;
+    RaidTrace::Note("destination", info->SpellName[0], "shared", source, int(slot.X * 100), int(slot.Y * 100),
+                    int(slot.Radius * 100));
+}
+
+// Commit a stack to the observed destination, including members already moving through it.
+bool WaitForShare(Relay const& state)
+{
+    float const span =
+        std::hypot(state.Anchors[0].first - state.Anchors[1].first, state.Anchors[0].second - state.Anchors[1].second);
+    for (auto const& cast : state.Shared)
+    {
+        if (cast.Active)
+            return true;
+
+        // Defer only when two observations put the next cast inside the crossing.
+        // A missed prediction expires, even when the caster stops casting.
+        uint32 const age = state.Updated - cast.Last;
+        if (cast.Period && age < cast.Period + 300 && age + 1000.0f * span / 7.0f + 1000.0f >= cast.Period &&
+            age > 2000)
+            return true;
+    }
+    return false;
+}
+
+void AssignRelay(Player* bot, Relay& state, bool watch)
+{
+    std::vector<Player*> ranged;
+    std::vector<Player*> healers;
+    std::vector<Player*> tanks;
+    std::vector<Player*> melee;
+    for (GroupReference* ref = bot->GetGroup()->GetFirstMember(); ref; ref = ref->next())
+    {
+        Player* member = ref->GetSource();
+        if (!member || !member->IsAlive() || !member->IsInMap(bot))
+            continue;
+
+        PlayerbotAI* ai = GET_PLAYERBOT_AI(member);
+        if (!ai)
+            continue;
+
+        if (ai->IsTank(member))
+            tanks.push_back(member);
+        else if (ai->IsHeal(member))
+            healers.push_back(member);
+        else if (ai->IsRanged(member))
+            ranged.push_back(member);
+        else
+            melee.push_back(member);
+    }
+
+    // Snapshot once. Temporary health buffs and deaths must not reshuffle the line.
+    // Order tanks by physical melee durability (main tank / armor / defense first) so
+    // mobile melee primaries receive the toughest physical tanks and spell watches take the rest.
+    auto tankMeleeScore = [](Player* member) -> double
+    {
+        PlayerbotAI* ai = GET_PLAYERBOT_AI(member);
+        bool const isMt = ai && ai->IsMainTank(member);
+        float const armor = member->GetArmor();
+        float const def = member->GetSkillValue(SKILL_DEFENSE) + member->GetRatingBonusValue(CR_DEFENSE_SKILL);
+        return (isMt ? 100000.0 : 0.0) + double(armor) + double(def) * 20.0;
+    };
+    std::stable_sort(tanks.begin(), tanks.end(),
+                     [&](Player* a, Player* b) { return tankMeleeScore(a) > tankMeleeScore(b); });
+    std::stable_sort(ranged.begin(), ranged.end(),
+                     [](Player* a, Player* b) { return a->GetMaxHealth() > b->GetMaxHealth(); });
+    // Rear support positions can be outside hostile spell range. Give healers
+    // who recover mana by attacking an enemy first choice of close assignments.
+    if (watch && healers.size() >= 4)
+        std::stable_partition(healers.begin(), healers.begin() + 4,
+                              [](Player* member) { return !GET_PLAYERBOT_AI(member)->HasSpell("shadowfiend"); });
+
+    auto append = [&](std::vector<Player*> const& members)
+    {
+        for (Player* member : members)
+        {
+            Relay::Member slot{};
+            slot.Guid = member->GetGUID();
+            state.Team.push_back(slot);
+        }
+    };
+    append(tanks);
+    append(melee);
+    append(ranged);
+    append(healers);
+    RaidRelay::AssignInitialSlots(state.Team, tanks.size(), melee.size(), ranged.size(), healers.size(), watch);
+}
+
+unsigned RelayLoad(Player* player, ObjectGuid source)
+{
+    unsigned stacks = 0;
+    for (auto const& entry : player->GetAppliedAuras())
+    {
+        AuraApplication const* application = entry.second;
+        Aura const* aura = application->GetBase();
+        if (!application->IsPositive() && aura->GetCasterGUID() == source)
+            stacks = std::max(stacks, unsigned(aura->GetStackAmount()));
+    }
+    return stacks;
+}
+
+// Re-evaluate from the usable floor. Players on raised terrain can be close
+// enough for a heal and still be hidden by the lip of the platform.
+void PlanSupportPoint(Player* bot, Relay const& state, std::array<Unit*, 4> const& enemies, Relay::Member& medic,
+                      float dx, float dy, float sign, float& x, float& y, float& z)
+{
+    auto& plan = medic.Support;
+    bool guardBlocked = false;
+    if (plan.Valid && plan.Post == medic.Post && !medic.Reserve)
+        for (auto const& member : state.Team)
+            if (!member.Healer && !member.Reserve && member.Post == medic.Post)
+                if (Player* g = ObjectAccessor::GetPlayer(*bot, member.Guid);
+                    g && g->IsAlive() && g->GetExactDist(enemies[member.Post]) <= 34.0f &&
+                    (bot->GetExactDist(g) > 39.0f || !bot->IsWithinLOSInMap(g)))
+                {
+                    guardBlocked = true;
+                    break;
+                }
+
+    if (!plan.Checked || guardBlocked || state.Updated - plan.Checked >= 2000 || plan.Post != medic.Post)
+    {
+        std::vector<Player*> patients;
+        for (auto const& member : state.Team)
+        {
+            if (member.Healer || member.Post < 2 || (!medic.Reserve && member.Post != medic.Post))
+                continue;
+
+            Player* player = ObjectAccessor::GetPlayer(*bot, member.Guid);
+            if (!player || !player->IsAlive() || player->GetExactDist(enemies[member.Post]) > 34.0f)
+                continue;
+
+            patients.push_back(player);
+            RaidTrace::Note("sight", bot->IsWithinLOSInMap(player) ? "visible" : "blocked", {}, player,
+                            int(bot->GetExactDist(player) * 100), int(bot->GetPositionZ() * 100),
+                            int(player->GetPositionZ() * 100));
+        }
+
+        // Prefer a stable point that covers both sides, then maximize patient
+        // coverage. Avoid tracking a moving patient across the whole arena.
+        int best = -1;
+        int rejectedFloor = 0, rejectedRange = 0, rejectedSight = 0;
+        float bestX = x, bestY = y, bestZ = z;
+        for (float across : {0.f, -2.f, 2.f, -4.f, 4.f, -6.f, 6.f, -8.f, 8.f})
+            for (float forward : {0.f, -2.f, 2.f, -4.f, 4.f, -6.f, 6.f, -8.f, 8.f})
+            {
+                float const px = x + dx * across + dy * sign * forward;
+                float const py = y + dy * across - dx * sign * forward;
+                float const floor = bot->GetMap()->GetHeight(px, py, z + 7.f, true, 12.f);
+                if (std::abs(floor - z) > 5.f)
+                {
+                    ++rejectedFloor;
+                    continue;
+                }
+
+                bool const frontsAlive = !state.Dead[0] || !state.Dead[1];
+                float const ownClearance = frontsAlive ? 46.0f : 32.0f;
+                float const minDist2 = medic.Post == 2 ? ownClearance : 46.0f;
+                float const minDist3 = medic.Post == 3 ? ownClearance : 46.0f;
+                bool const frontBlocked =
+                    frontsAlive && state.Anchored &&
+                    std::any_of(state.Anchors.begin(), state.Anchors.end(),
+                                [&](auto const& pos) { return std::hypot(px - pos.first, py - pos.second) < 57.f; });
+                if ((enemies[2] && enemies[2]->GetExactDist2d(px, py) < minDist2) ||
+                    (enemies[3] && enemies[3]->GetExactDist2d(px, py) < minDist3) || frontBlocked)
+                {
+                    ++rejectedRange;
+                    continue;
+                }
+
+                int sides = 0, count = 0;
+                for (Player* patient : patients)
+                {
+                    if (patient->GetExactDist(px, py, floor) > 38.5f)
+                        continue;
+
+                    if (!bot->GetMap()->isInLineOfSight(
+                            px, py, floor + bot->GetCollisionHeight(), patient->GetPositionX(), patient->GetPositionY(),
+                            patient->GetPositionZ() + patient->GetCollisionHeight(), bot->GetPhaseMask(),
+                            LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                    {
+                        ++rejectedSight;
+                        continue;
+                    }
+
+                    sides |= patient->GetExactDist(enemies[2]) < patient->GetExactDist(enemies[3]) ? 1 : 2;
+                    ++count;
+                }
+
+                int const score = (sides == 3 ? 10000 : 0) + count * 200 +
+                                  (plan.Valid && std::hypot(plan.X - px, plan.Y - py) < 1.f ? 60 : 0) + 40 -
+                                  int(std::hypot(across, forward));
+                if (score > best)
+                {
+                    best = score;
+                    bestX = px;
+                    bestY = py;
+                    bestZ = floor;
+                }
+            }
+
+        plan = {state.Updated, medic.Post, bestX, bestY, bestZ, best >= 0};
+        RaidTrace::Note("placement", "rejected", {}, bot, rejectedFloor, rejectedRange, rejectedSight);
+        RaidTrace::Note("placement", plan.Valid ? "selected" : "fallback", {}, bot, int(bestX * 100), int(bestY * 100),
+                        int(bestZ * 100));
+    }
+
+    if (plan.Valid)
+    {
+        x = plan.X;
+        y = plan.Y;
+        z = plan.Z;
+    }
+}
+
+// Compare direct heals against the cast that is actually aimed at the patient.
+// A cast start and a positive gain are separate events in the reviewer trace.
+bool TryTimelyHeal(PlayerbotAI* ai, Player* healer, Player* patient, Unit* source, Spell* incoming)
+{
+    int32 damage = 0;
+    int32 remaining = 0;
+    bool const melee = !incoming && source->GetVictim() == patient && source->IsWithinMeleeRange(patient);
+    if (melee)
+    {
+        if (patient->GetHealthPct() >= 60.f)
+            return false;
+
+        remaining = source->getAttackTimer(BASE_ATTACK);
+    }
+    else
+    {
+        if (!incoming || incoming->m_targets.GetUnitTargetGUID() != patient->GetGUID() ||
+            patient->GetHealthPct() >= 75.f)
+            return false;
+
+        auto const* hostile = incoming->GetSpellInfo();
+        for (auto const& effect : hostile->GetEffects())
+            if (effect.Effect == SPELL_EFFECT_SCHOOL_DAMAGE)
+                damage += std::max(0, effect.BasePoints);
+        if (!damage)
+            return false;
+
+        float const distance = std::max(
+            5.f, source->GetDistance(patient->GetPositionX(), patient->GetPositionY(), patient->GetPositionZ()));
+        int32 const flight = hostile->Speed > 0.f ? int32(1000.f * distance / hostile->Speed) : 0;
+        remaining = std::max(0, incoming->GetCastTimeRemaining()) + flight;
+    }
+
+    auto known = [&](char const* name) -> SpellInfo const*
+    {
+        uint32 id = ai->GetAiObjectContext()->GetValue<uint32>("spell id", name)->Get();
+        return id && healer->HasSpell(id) ? sSpellMgr->GetSpellInfo(id) : nullptr;
+    };
+
+    for (auto spell : {"holy light", "greater heal", "healing wave", "nourish", "healing touch"})
+        if (auto const* info = known(spell))
+        {
+            int32 const duration = int32(info->CalcCastTime(healer));
+            if (duration + 100 < remaining)
+                return false;
+
+            RaidTrace::Note("deadline", spell, "late", patient, remaining, duration, damage);
+            break;
+        }
+
+    if (melee && !ai->HasAura("power word: shield", patient) && !ai->HasAura("weakened soul", patient) &&
+        known("power word: shield") && ai->CanCastSpell("power word: shield", patient) &&
+        ai->CastSpell("power word: shield", patient))
+    {
+        RaidTrace::Note("deadline", "power word: shield", "swing", patient, remaining);
+        return true;
+    }
+
+    for (auto spell : {"flash of light", "flash heal", "lesser healing wave"})
+    {
+        auto const* info = known(spell);
+        if (!info)
+            continue;
+
+        int32 const duration = int32(info->CalcCastTime(healer));
+        auto const& effect = info->GetEffect(EFFECT_0);
+        uint32 const estimate = healer->SpellHealingBonusDone(patient, info, std::max(0, effect.BasePoints), HEAL, 0);
+        if (duration + 50 >= remaining || patient->GetHealth() + estimate <= uint32(damage))
+        {
+            RaidTrace::Note("deadline", spell, "insufficient", patient, remaining, duration, estimate);
+            continue;
+        }
+
+        if (ai->CanCastSpell(spell, patient) && ai->CastSpell(spell, patient))
+        {
+            RaidTrace::Note("deadline", spell, melee ? "swing" : "selected", patient, remaining, duration, estimate);
+            RaidTrace::Note("support", spell, "timely", patient);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SupportWatch(PlayerbotAI* ai, Player* healer, Unit* source, Relay const& state, int post)
+{
+    Spell* incoming = source->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    Player* patient = incoming ? ObjectAccessor::GetPlayer(*healer, incoming->m_targets.GetUnitTargetGUID()) : nullptr;
+    if (!patient || !patient->IsAlive() || patient->GetGroup() != healer->GetGroup())
+    {
+        patient = nullptr;
+        for (auto const& member : state.Team)
+            if (member.Post == post && !member.Healer)
+            {
+                Player* guard = ObjectAccessor::GetPlayer(*healer, member.Guid);
+                if (guard && guard->IsAlive() && guard->GetHealthPct() < 90.0f)
+                {
+                    patient = guard;
+                    break;
+                }
+            }
+    }
+
+    if (!patient || healer->GetDistance(patient) > 40.0f || !healer->IsWithinLOSInMap(patient))
+        return false;
+
+    if (healer->IsNonMeleeSpellCast(false))
+        return true;
+
+    if (TryTimelyHeal(ai, healer, patient, source, incoming))
+        return true;
+
+    // Skip heavy-heal spam on near-full tanks when a single bolt is not lethal.
+    // Non-tank ranged guards (<20k HP) can be 2-shot by bolts, so never skimp on them.
+    bool const tankBuffer = patient->GetMaxHealth() >= 20000;
+    if (tankBuffer && patient->GetHealthPct() >= 93.0f)
+        return false;
+
+    // Conserve mana with efficient heals only when a tank has a healthy buffer
+    // or no hostile bolt is incoming on a topped-off guard.
+    if ((tankBuffer && patient->GetHealthPct() >= 76.0f) || (!incoming && patient->GetHealthPct() >= 88.0f))
+        for (auto spell : {"flash of light", "flash heal", "lesser healing wave", "nourish"})
+            if (ai->HasSpell(spell) && ai->CanCastSpell(spell, patient) && ai->CastSpell(spell, patient))
+            {
+                RaidTrace::Note("support", spell, "efficient", patient);
+                return true;
+            }
+
+    // A second hit can land before a reactive cast finishes. Use the observed cast target.
+    for (auto spell : {"holy light", "greater heal", "healing wave", "nourish", "healing touch"})
+        if (ai->HasSpell(spell) && ai->CanCastSpell(spell, patient) && ai->CastSpell(spell, patient))
+        {
+            RaidTrace::Note("support", spell, "watch", patient);
+            return true;
+        }
+
+    return false;
+}
+
+bool HasPrimaryCoverage(Player* bot, Relay const& state, int post, Unit* primary, ObjectGuid except = {})
+{
+    if (!primary || state.Dead[post])
+        return false;
+
+    Unit* victim = primary->GetVictim();
+    if (!victim || !victim->IsAlive())
+        return false;
+
+    for (auto const& other : state.Team)
+    {
+        if (!other.Healer || other.Post != post || other.Guid == except)
+            continue;
+
+        Player* backup = ObjectAccessor::GetPlayer(*bot, other.Guid);
+        if (backup && backup->IsAlive() && !backup->isMoving() && backup->GetPowerPct(POWER_MANA) > 15.0f &&
+            backup->GetExactDist(victim) <= 38.0f && backup->IsWithinLOSInMap(victim))
+            return true;
+    }
+    return false;
+}
+
+void RotateHealer(Player* bot, Relay& state, std::array<Unit*, 4> const& enemies, ObjectGuid guardId, int post)
+{
+    Unit* enemy = enemies[post];
+    Player* guard = ObjectAccessor::GetPlayer(*bot, guardId);
+    if (!guard)
+        return;
+
+    Relay::Member* local = nullptr;
+    Relay::Member* outgoing = nullptr;
+    Relay::Member* incoming = nullptr;
+    float best = 60.0f;
+    for (auto& member : state.Team)
+    {
+        if (!member.Healer || member.Reserve)
+            continue;
+
+        Player* player = ObjectAccessor::GetPlayer(*bot, member.Guid);
+        if (!player || !player->IsAlive())
+            continue;
+
+        if (member.Post == post)
+        {
+            if (member.ReturnPost >= 0)
+                outgoing = &member;
+            else
+                local = &member;
+        }
+        else if (member.Post < 2 && player->GetExactDist(enemy) < 90.0f && player->GetPowerPct(POWER_MANA) > best &&
+                 HasPrimaryCoverage(bot, state, member.Post, enemies[member.Post], member.Guid))
+        {
+            incoming = &member;
+            best = player->GetPowerPct(POWER_MANA);
+        }
+    }
+
+    // A healer passing through range may still be moving for several seconds.
+    // Require a visible positive cast on a guard from the new position.
+    if (outgoing && !local)
+        outgoing->ReturnPost = -1;
+    if (!local)
+        return;
+
+    Player* player = ObjectAccessor::GetPlayer(*bot, local->Guid);
+    // A rear bridge reserve can take over a low-mana watch without drawing either
+    // primary front healer away. Require stationary range, LOS, healthy guard, and clear mana margin.
+    if (!outgoing && player->GetPowerPct(POWER_MANA) < 35.f && guard->GetHealthPct() >= 50.f)
+        for (auto& spare : state.Team)
+        {
+            if (!spare.Healer || !spare.Reserve || spare.Post < 2)
+                continue;
+            Player* backup = ObjectAccessor::GetPlayer(*bot, spare.Guid);
+            if (!backup || !backup->IsAlive() || backup->isMoving() ||
+                backup->GetPowerPct(POWER_MANA) < std::max(30.f, player->GetPowerPct(POWER_MANA) + 20.f))
+                continue;
+
+            if (backup->GetExactDist(guard) > 39.f || !backup->IsWithinLOSInMap(guard))
+                continue;
+
+            if (Spell* help = backup->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+                help && help->GetSpellInfo()->IsPositive())
+                if (Player* target = ObjectAccessor::GetPlayer(*bot, help->m_targets.GetUnitTargetGUID());
+                    target && target->IsAlive())
+                    RaidTrace::Note("coverage", "receiving", help->GetSpellInfo()->SpellName[0], target, post,
+                                    help->GetCastTimeRemaining(), int(target->GetHealthPct()));
+            RaidTrace::Note("relief", "standby", {}, player, post, int(player->GetPowerPct(POWER_MANA)));
+            std::swap(spare.Post, local->Post);
+            std::swap(spare.Reserve, local->Reserve);
+            local->Support.Valid = spare.Support.Valid = false;
+            local->Support.Checked = spare.Support.Checked = 0;
+            RaidTrace::Note("relief", "takeover", {}, backup, post, int(backup->GetPowerPct(POWER_MANA)));
+            return;
+        }
+
+    Spell* cast = player->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (outgoing && guard->GetHealthPct() >= 65.0f && cast && cast->GetSpellInfo()->IsPositive() &&
+        !player->isMoving() && player->GetExactDist(guard) <= 39.0f && player->IsWithinLOSInMap(guard) &&
+        std::any_of(state.Team.begin(), state.Team.end(),
+                    [&](auto const& member) {
+                        return member.Post == post && !member.Healer &&
+                               member.Guid == cast->m_targets.GetUnitTargetGUID();
+                    }))
+    {
+        outgoing->Post = outgoing->ReturnPost;
+        outgoing->ReturnPost = -1;
+        RaidTrace::Note("relief", "ready", {}, player, post);
+    }
+    else if (!outgoing && incoming && player->GetPowerPct(POWER_MANA) < 40.0f)
+    {
+        RaidTrace::Note("coverage", "reserved", {}, enemies[incoming->Post]->GetVictim(), incoming->Post, post);
+        local->ReturnPost = incoming->Post;
+        incoming->Post = post;
+        RaidTrace::Note("relief", "approach", {}, ObjectAccessor::GetPlayer(*bot, incoming->Guid), post);
+    }
+}
+
+void RefreshRelay(Player* bot, Relay& state, std::array<Unit*, 4> const& enemies, unsigned limit)
+{
+    for (int post : {0, 1})
+        ObserveSharedCast(enemies[post], state.Shared[post], state.Updated);
+
+    // Remember separate tank positions through a crossing. Following the moving enemies
+    // instead would bring both groups to the midpoint and expose them to both debuffs.
+    if (!state.Anchored && enemies[0] && enemies[1] && enemies[0]->GetVictim() && enemies[1]->GetVictim())
+    {
+        float const span = enemies[0]->GetExactDist2d(enemies[1]);
+        if (span > 20.0f)
+        {
+            float const extra = std::clamp((70.0f - span) / 2.0f, 0.0f, 12.0f);
+            for (int i : {0, 1})
+            {
+                float const x = enemies[i]->GetPositionX();
+                float const y = enemies[i]->GetPositionY();
+                state.Anchors[i] = {x + extra * (x - enemies[1 - i]->GetPositionX()) / span,
+                                    y + extra * (y - enemies[1 - i]->GetPositionY()) / span};
+            }
+            // Prefer a point clear of the entire watch formation, including reserves.
+            // Test progressively shorter pulls when a wall or a ledge limits the lane.
+            if (enemies[2] && enemies[3])
+            {
+                float const width = enemies[2]->GetExactDist2d(enemies[3]);
+                if (width > 50.0f)
+                {
+                    float const dx = (enemies[3]->GetPositionX() - enemies[2]->GetPositionX()) / width;
+                    float const dy = (enemies[3]->GetPositionY() - enemies[2]->GetPositionY()) / width;
+                    float const sign = (enemies[0]->GetPositionX() - enemies[2]->GetPositionX()) * dy <
+                                               (enemies[0]->GetPositionY() - enemies[2]->GetPositionY()) * dx
+                                           ? -1.0f
+                                           : 1.0f;
+                    int const other = enemies[0]->GetExactDist2d(enemies[2]) > enemies[0]->GetExactDist2d(enemies[3]);
+                    for (int i : {0, 1})
+                    {
+                        Unit* watch = enemies[2 + (i ^ other)];
+                        constexpr float watchDepth = 34.0f;
+                        constexpr float clearance = 55.0f;
+                        constexpr float slack = 8.0f;  // melee stop distance plus movement tolerance
+                        float const z = watch->GetPositionZ();
+                        for (float depth :
+                             {watchDepth + clearance + slack, watchDepth + clearance, 87.0f, 70.0f, 62.0f})
+                        {
+                            float const x = watch->GetPositionX() + dy * sign * depth;
+                            float const y = watch->GetPositionY() - dx * sign * depth;
+                            float const floor = bot->GetMap()->GetHeight(x, y, z + 2.0f, true, 7.0f);
+                            if (std::abs(floor - z) > 1.5f ||
+                                !bot->GetMap()->isInLineOfSight(x, y, floor + 1.0f, enemies[i]->GetPositionX(),
+                                                                enemies[i]->GetPositionY(), z + 1.0f,
+                                                                bot->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS,
+                                                                VMAP::ModelIgnoreFlags::Nothing))
+                                continue;
+
+                            state.Anchors[i] = {x, y};
+                            RaidTrace::Note("lane", "anchor", {}, enemies[i], int(x * 100), int(y * 100), int(depth));
+                            break;
+                        }
+                    }
+                }
+            }
+            state.Anchored = true;
+        }
+    }
+
+    auto isAlive = [&](Relay::Member const& m) -> bool
+    {
+        Player* player = ObjectAccessor::GetPlayer(*bot, m.Guid);
+        return player && player->IsAlive();
+    };
+    auto const transitions = RaidRelay::ReconcilePosts(state.Team, state.Dead, bool(state.Targets[2]), isAlive);
+    for (auto const& ev : transitions)
+    {
+        Player* player = ObjectAccessor::GetPlayer(*bot, state.Team[ev.MemberIndex].Guid);
+        char const* reason = ev.Reason == RaidRelay::TransitionReason::FoldToFront        ? "fold_front"
+                             : ev.Reason == RaidRelay::TransitionReason::RedeployRearTank ? "redeploy_rear_tank"
+                             : ev.Reason == RaidRelay::TransitionReason::DistributeToRear ? "distribute_rear"
+                             : ev.Reason == RaidRelay::TransitionReason::FoldToRear       ? "fold_rear"
+                                                                                          : "rebalance_rear";
+        if (player)
+            RaidTrace::Note("transition", reason, {}, player, ev.FromPost, ev.ToPost);
+    }
+
+    std::array<bool, 4> covered{};
+    std::array<bool, 4> medic{};
+    std::array<Relay::Member*, 4> guards{};
+    std::array<Relay::Member*, 4> reserves{};
+    RaidRelay::SelectRearRoles(state.Team, guards, reserves, isAlive);
+    for (auto& member : state.Team)
+    {
+        Player* player = ObjectAccessor::GetPlayer(*bot, member.Guid);
+        if (!player || !player->IsAlive())
+            continue;
+
+        int const post = member.Post;
+        Unit* enemy = enemies[post];
+        if (!enemy || !enemy->IsAlive())
+            continue;
+
+        if (member.Healer && member.Reserve)
+            continue;
+
+        if (member.Healer)
+            medic[post] = true;
+        else
+        {
+            if (post >= 2)
+                covered[post] |= member.Reserve && player->GetExactDist(enemy) <= 32.0f;
+            else if (member.Tank && enemy->GetVictim() == player)
+                covered[post] = player->GetExactDist2d(state.Anchors[post].first, state.Anchors[post].second) < 8.0f &&
+                                player->GetExactDist(enemy) < 12.0f;
+        }
+
+        // Observe every source even when it is not assigned. Reassigning a player or
+        // moving a primary cannot turn a previously handled exposure into a new one.
+        if (member.Healer)
+            continue;
+
+        int const pair = post / 2;
+        for (int source : {0, 1, 2, 3})
+        {
+            if (!enemies[source])
+                continue;
+
+            unsigned const stacks = RelayLoad(player, state.Targets[source]);
+            unsigned const previous = std::exchange(member.Exposure[source], stacks);
+            if (previous == stacks)
+                continue;
+
+            RaidTrace::Note("exposure", enemies[source]->GetName(), {}, player, post, previous, stacks);
+            if (state.Crossing[pair] || previous >= limit || stacks < limit)
+                continue;
+
+            if (source == post)
+            {
+                state.Pending[pair] = true;
+                RaidTrace::Note("exchange", "threshold", enemies[source]->GetName(), player, pair, post, stacks);
+            }
+        }
+    }
+
+    bool const frontsAlive = !state.Dead[0] || !state.Dead[1];
+    if (enemies[2] || enemies[3])
+        for (int post : {2, 3})
+        {
+            if (!enemies[post] || state.Dead[post])
+                continue;
+
+            if (guards[post] && !state.Crossing[0] && !state.Crossing[1])
+                RotateHealer(bot, state, enemies, guards[post]->Guid, post);
+
+            if (frontsAlive)
+                if (auto* backup = reserves[post];
+                    backup && !state.Crossing[1] && (!guards[post] || !guards[post]->Tank))
+                {
+                    auto* guard = guards[post];
+                    auto* player = guard ? ObjectAccessor::GetPlayer(*bot, guard->Guid) : nullptr;
+                    auto* next = ObjectAccessor::GetPlayer(*bot, backup->Guid);
+                    Spell* cast = enemies[post]->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+                    if (next && (!player || (cast && cast->m_targets.GetUnitTargetGUID() == guard->Guid &&
+                                             next->GetExactDist(enemies[post]) <= 33.0f && next->GetHealthPct() > 85.0f)))
+                    {
+                        backup->Reserve = false;
+                        if (guard)
+                            guard->Reserve = true;
+                        RaidTrace::Note("rotation", "watch", {}, next, post);
+                    }
+                }
+
+            for (bool healer : {false, true})
+            {
+                if (healer && medic[post])
+                    continue;
+
+                unsigned occupied = 0;
+                float best = std::numeric_limits<float>::max();
+                Relay::Member* relief = nullptr;
+                for (auto& member : state.Team)
+                {
+                    if (member.Healer != healer)
+                        continue;
+
+                    Player* player = ObjectAccessor::GetPlayer(*bot, member.Guid);
+                    if (!player || !player->IsAlive())
+                        continue;
+
+                    if (member.Post == post)
+                    {
+                        if (!member.Healer || !member.Reserve)
+                            ++occupied;
+                        continue;
+                    }
+
+                    if (member.Tank)
+                        continue;
+
+                    if (frontsAlive)
+                    {
+                        if (member.Post >= 2 || (!healer && !PlayerbotAI::IsRanged(player)))
+                            continue;
+
+                        if (healer && !HasPrimaryCoverage(bot, state, member.Post, enemies[member.Post], member.Guid))
+                            continue;
+                    }
+                    else
+                    {
+                        // With all front bosses dead, only pull emergency coverage from the peer rear post
+                        // when this living post is completely unstaffed and the peer has >=2 matching members.
+                        if (occupied > 0 || member.Post < 2 || (healer && member.Reserve))
+                            continue;
+                        unsigned peerCount = 0;
+                        for (auto const& other : state.Team)
+                            if (other.Post == member.Post && other.Healer == healer &&
+                                (!other.Healer || !other.Reserve) && isAlive(other))
+                                ++peerCount;
+                        if (peerCount < 2)
+                            continue;
+                    }
+
+                    float const dist = player->GetExactDist(enemies[post]);
+                    if (dist < best)
+                    {
+                        best = dist;
+                        relief = &member;
+                    }
+                }
+                bool const replace =
+                    frontsAlive && !healer && !reserves[post] && occupied >= 1 && !state.Crossing[1] && !state.Dead[post ^ 1];
+                if ((!occupied || replace) && relief)
+                {
+                    relief->Post = post;
+                    relief->Reserve = replace && guards[post];
+                    RaidTrace::Note("relief",
+                                    healer    ? "healer"
+                                    : replace ? "reserve"
+                                              : "ranged",
+                                    {}, ObjectAccessor::GetPlayer(*bot, relief->Guid), post);
+                }
+            }
+        }
+
+    auto isRangedMember = [&](Relay::Member const& m) -> bool
+    {
+        Player* player = ObjectAccessor::GetPlayer(*bot, m.Guid);
+        return player && PlayerbotAI::IsRanged(player);
+    };
+
+    for (int pair : {0, 1})
+    {
+        int const first = pair * 2;
+        if (state.Dead[first] || state.Dead[first + 1] || !enemies[first] || !enemies[first + 1])
+            continue;
+
+        bool const waiting = state.Crossing[pair];
+        if (pair && waiting)
+        {
+            uint32 const elapsed = state.Updated >= state.CrossingStart[pair] ? state.Updated - state.CrossingStart[pair] : 0;
+            auto const decision = RaidRelay::EvaluateRearRelease(state.Team, covered, elapsed, 12000, isAlive);
+            if (decision.Reassigned)
+                RaidTrace::Note("release", "reassign", {}, enemies[first], pair, state.Generation[pair]);
+
+            if (decision.Action == RaidRelay::ReleaseAction::Wait)
+                continue;
+
+            if (decision.Action != RaidRelay::ReleaseAction::Release)
+            {
+                char const* why =
+                    decision.Action == RaidRelay::ReleaseAction::HoldTimeout ? "timeout_hold" : "hold";
+                for (int side : {2, 3})
+                    if (!decision.SideCovered[side - 2])
+                        RaidTrace::Note("release", why, {}, enemies[side], pair, state.Generation[pair], side);
+                state.Crossing[pair] = false;
+                state.Pending[pair] = false;
+                RaidTrace::Note("swap", "aborted", why, enemies[first], pair, state.Generation[pair]);
+                continue;
+            }
+        }
+        else if (waiting ? !covered[first] || !covered[first + 1] : !state.Pending[pair] || (!pair && WaitForShare(state)))
+            continue;
+
+        if (pair && !waiting)
+        {
+            RaidRelay::EnsureRearVanguard(state.Team, state.Dead, isAlive, isRangedMember);
+            bool hasAnyReserve = std::any_of(state.Team.begin(), state.Team.end(),
+                                             [&](auto const& m) { return !m.Healer && m.Post >= 2 && m.Reserve && isAlive(m); });
+            if (!hasAnyReserve)
+            {
+                state.Pending[pair] = false;
+                RaidTrace::Note("release", "hold", "no_vanguard", enemies[first], pair, state.Generation[pair]);
+                continue;
+            }
+        }
+
+        state.Pending[pair] = false;
+        if (!waiting)
+        {
+            ++state.Generation[pair];
+            state.CrossingStart[pair] = state.Updated;
+        }
+
+        // For mobile primaries, exchange enemies between fixed stacks. Only tanks
+        // close the distance to acquire the opposite victim and bring it home.
+        if (pair == 0 && !waiting)
+            std::swap(state.Anchors[0], state.Anchors[1]);
+
+        for (auto& member : state.Team)
+            if (member.Post / 2 == pair &&
+                (pair ? ((!member.Healer || (!frontsAlive && waiting)) && member.Reserve != waiting) : !waiting))
+                member.Post ^= 1;
+
+        if (waiting)
+            for (int side : {first, first + 1})
+                RaidTrace::Note("release", "covered", {}, enemies[side], pair, state.Generation[pair], side);
+
+        state.Crossing[pair] = !waiting;
+        RaidTrace::Note("swap", waiting ? "arrived" : "loaded", {}, enemies[first], pair, state.Generation[pair]);
+    }
+}
+}  // namespace
+
+bool JsonRelayAction::Execute(Event /*event*/)
+{
+    auto* turn = RaidExecution::Turn::For(bot);
+    if (!turn || turn->Defending || !bot->GetGroup() || !isUseful())
+        return false;
+
+    auto& state = RaidCoordinatorMgr::instance().GetFor(bot).GetRelay();
+    uint32 const epoch = RaidJsonMode::instance().PullEpoch();
+    uint32 const now = getMSTime();
+    if (state.Epoch != epoch || state.Key != qualifier || now - state.Updated > 10000)
+    {
+        state = {};
+        state.Epoch = epoch;
+        state.Key = qualifier;
+        AssignRelay(bot, state, _names.size() == 4);
+    }
+
+    std::array<Unit*, 4> enemies{};
+    for (size_t i = 0; i < _names.size(); ++i)
+    {
+        auto& guid = state.Targets[i];
+        if (!guid)
+            for (ObjectGuid const& candidate : AI_VALUE(GuidVector, "nearest npcs"))
+            {
+                Unit* unit = botAI->GetUnit(candidate);
+                if (unit && unit->IsAlive() && MatchesNameOrEntry(botAI, unit, _names[i]))
+                {
+                    guid = candidate;
+                    break;
+                }
+            }
+
+        if (!guid || state.Dead[i])
+            continue;
+
+        enemies[i] = ObjectAccessor::GetUnit(*bot, guid);
+        if (enemies[i] && !enemies[i]->IsAlive())
+        {
+            state.Dead[i] = true;
+            if (state.Crossing[i / 2])
+                RaidTrace::Note("release", "source died", {}, enemies[i], i / 2, state.Generation[i / 2], i);
+            state.Crossing[i / 2] = state.Pending[i / 2] = false;
+            enemies[i] = nullptr;
+        }
+    }
+
+    if (!state.Updated || now - state.Updated >= 150)
+    {
+        state.Updated = now;
+        RefreshRelay(bot, state, enemies, _limit);
+    }
+
+    auto const it = std::find_if(state.Team.begin(), state.Team.end(),
+                                 [&](auto const& member) { return member.Guid == bot->GetGUID(); });
+    if (it == state.Team.end())
+        return false;
+
+    int const post = it->Post;
+    Unit* enemy = enemies[post];
+    if (!enemy)
+        return false;
+
+    bool const healer = it->Healer;
+    bool const tank = it->Tank;
+    bool const frontsAlive = !state.Dead[0] || !state.Dead[1];
+    // Stationary rear casters always require standoff for healers (and ranged/guards) even
+    // after both front bosses die, so healers never walk into bolt range.
+    bool const guarding = post >= 2 && (frontsAlive || healer || tank || PlayerbotAI::IsRanged(bot));
+    float gx = enemy->GetPositionX();
+    float gy = enemy->GetPositionY();
+    float gz = enemy->GetPositionZ();
+    if (post < 2 && state.Anchored && !state.Dead[1 - post])
+    {
+        gx = state.Anchors[post].first;
+        gy = state.Anchors[post].second;
+    }
+    if (guarding)
+    {
+        gx = _watchX[post - 2];
+        gy = _watchY[post - 2];
+        gz = _watchZ;
+        int const peer = 3 - post;
+        float const span = std::max(1.0f, std::hypot(_watchX[peer] - gx, _watchY[peer] - gy));
+        float const dx = (_watchX[peer] - gx) / span;
+        float const dy = (_watchY[peer] - gy) / span;
+        float const inset = std::min(healer ? (frontsAlive ? 26.0f : 12.0f) : 4.0f, span * 0.38f);
+        float frontX = 0.0f;
+        float frontY = 0.0f;
+        bool hasFrontRef = false;
+        if (Unit* front = enemies[0] ? enemies[0] : enemies[1])
+        {
+            frontX = front->GetPositionX();
+            frontY = front->GetPositionY();
+            hasFrontRef = true;
+        }
+        else if (state.Anchored)
+        {
+            frontX = 0.5f * (state.Anchors[0].first + state.Anchors[1].first);
+            frontY = 0.5f * (state.Anchors[0].second + state.Anchors[1].second);
+            hasFrontRef = true;
+        }
+        float const sign = hasFrontRef && (frontX - gx) * dy < (frontY - gy) * dx ? -1.0f : 1.0f;
+        float const depth = (healer         ? (it->Reserve ? 34.0f : frontsAlive ? 42.0f : 34.0f)
+                             : tank         ? (frontsAlive ? 18.0f : 3.0f)
+                             : it->Reserve  ? 30.0f
+                             : frontsAlive  ? 23.0f
+                                            : 26.0f) *
+                            sign;
+        gx += dx * inset + dy * depth;
+        gy += dy * inset - dx * depth;
+        if (healer && it->Reserve)
+        {
+            gx += dx * (0.5f * span - inset);
+            gy += dy * (0.5f * span - inset);
+        }
+        if (healer && span >= 50.0f && enemies[2] && enemies[3])
+            PlanSupportPoint(bot, state, enemies, *it, dx, dy, sign, gx, gy, gz);
+    }
+    else if (post >= 2 && !healer && !tank)
+    {
+        // Melee DPS closing on a rear caster after both fronts die: stop slightly back
+        // from the tank (3y) so the tank stays nearest for single-target bolts.
+        float const dist = bot->GetExactDist2d(gx, gy);
+        if (dist > 5.0f)
+        {
+            gx += (bot->GetPositionX() - gx) * (4.5f / dist);
+            gy += (bot->GetPositionY() - gy) * (4.5f / dist);
+        }
+    }
+
+    turn->Defending = true;
+    if (post < 2)
+        for (int source : {0, 1})
+        {
+            auto const& cast = state.Shared[source];
+            if (!cast.Active || cast.Radius <= 0)
+                continue;
+
+            float const distance = bot->GetExactDist(cast.X, cast.Y, cast.Z);
+            if (distance > cast.Radius && (source != post || distance > cast.Radius + 10.0f))
+                continue;
+
+            turn->X = cast.X;
+            turn->Y = cast.Y;
+            turn->Radius = cast.Radius * 0.8f;
+            RaidTrace::Note("commit", "share", {}, enemies[source], post, int(distance * 100), bot->isMoving());
+            if (distance > turn->Radius)
+                MoveTo(bot->GetMapId(), cast.X, cast.Y, cast.Z, false, false, false, false,
+                       MovementPriority::MOVEMENT_COMBAT, false, false, true);
+            else if (bot->isMoving())
+                bot->StopMoving();
+
+            return !healer;
+        }
+
+    // Confirm pickup before dragging. A tank from the other assignment cannot satisfy this post.
+    Unit* victim = enemy->GetVictim();
+    bool const held =
+        victim && std::any_of(state.Team.begin(), state.Team.end(),
+                              [&](auto const& member)
+                              { return member.Tank && member.Post == post && member.Guid == victim->GetGUID(); });
+    bool const pickup = tank && post < 2 && !held && bot->IsValidAttackTarget(enemy);
+    turn->LocalTank = tank && !pickup;
+    turn->X = gx;
+    turn->Y = gy;
+    // A two-yard correction can restore sight across a ledge. An ordinary
+    // stack tolerance would silently accept the blocked position.
+    turn->Radius = guarding ? (healer ? (it->Support.Valid ? 0.8f : 3.f) : 1.5f) : 3.f;
+    RaidTrace::Note("relay", healer ? "heal" : tank ? "tank" : "attack", {}, enemy, post, int(gx * 100), int(gy * 100));
+    if (pickup && bot->GetExactDist(enemy) <= 29.0f)
+    {
+        if (AI_VALUE(Unit*, "current target") != enemy)
+            return Attack(enemy);
+
+        if (victim && botAI->DoSpecificAction("taunt spell", Event(), true))
+        {
+            RaidTrace::Note("taunt", "request", {}, enemy, post, state.Generation[0]);
+            return true;
+        }
+    }
+
+    if (pickup && victim)
+    {
+        gx = enemy->GetPositionX();
+        gy = enemy->GetPositionY();
+        if (state.Crossing[0])
+        {
+            turn->X = gx;
+            turn->Y = gy;
+            RaidTrace::Note("exchange", "close", {}, enemy, post, state.Generation[0], int(bot->GetExactDist(enemy)));
+            if (bot->GetExactDist(enemy) < 25.0f)
+            {
+                if (bot->isMoving())
+                    bot->StopMoving();
+
+                return true;
+            }
+        }
+    }
+
+    // Let a committed local heal finish before moving the new owner.
+    if (guarding && healer && !it->Reserve)
+        if (Spell* heal = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            heal && heal->GetSpellInfo()->IsPositive() && heal->GetCastTimeRemaining() <= 550)
+            return true;
+
+    if (bot->GetExactDist(gx, gy, gz) > turn->Radius)
+    {
+        bool const moved = MoveTo(bot->GetMapId(), gx, gy, gz, false, false, false, false,
+                                  MovementPriority::MOVEMENT_COMBAT, false, false, true);
+        if (moved && guarding && state.Crossing[1] && it->Reserve && !healer)
+            YieldChannelForTransfer(bot);
+
+        SharePointRoute(bot, gx, gy, gz);
+        if (moved || bot->isMoving())
+            return true;
+    }
+
+    // Distant groups can have a different local recovery target than the raid leader.
+    if (healer && !bot->IsNonMeleeSpellCast(false))
+    {
+        float const manaPct = bot->GetPowerPct(POWER_MANA);
+        if (manaPct < 60.0f && botAI->HasSpell("shadowfiend") && botAI->CanCastSpell("shadowfiend", enemy) &&
+            botAI->CastSpell("shadowfiend", enemy))
+        {
+            RaidTrace::Note("recovery", "shadowfiend", "local", enemy);
+            return true;
+        }
+        if (manaPct < 55.0f && botAI->HasSpell("mana tide totem") && botAI->CanCastSpell("mana tide totem", bot) &&
+            botAI->CastSpell("mana tide totem", bot))
+        {
+            RaidTrace::Note("recovery", "mana tide totem", "local", bot);
+            return true;
+        }
+        if (manaPct < 55.0f && botAI->HasSpell("innervate"))
+        {
+            Player* lowestMedic = bot;
+            float lowestMana = manaPct;
+            for (auto const& member : state.Team)
+            {
+                if (!member.Healer)
+                    continue;
+                Player* ally = ObjectAccessor::GetPlayer(*bot, member.Guid);
+                if (!ally || !ally->IsAlive() || bot->GetDistance(ally) > 38.0f || botAI->HasAura("innervate", ally))
+                    continue;
+                if (ally->GetPowerPct(POWER_MANA) < lowestMana)
+                {
+                    lowestMana = ally->GetPowerPct(POWER_MANA);
+                    lowestMedic = ally;
+                }
+            }
+            if (lowestMana < 55.0f && !botAI->HasAura("innervate", lowestMedic) &&
+                botAI->CanCastSpell("innervate", lowestMedic) && botAI->CastSpell("innervate", lowestMedic))
+            {
+                RaidTrace::Note("recovery", "innervate", "local", lowestMedic);
+                return true;
+            }
+        }
+        if (manaPct < 60.0f && botAI->HasSpell("divine plea") && botAI->CanCastSpell("divine plea", bot) &&
+            (!victim || !victim->IsPlayer() || victim->GetHealthPct() >= 75.0f) &&
+            botAI->CastSpell("divine plea", bot))
+        {
+            RaidTrace::Note("recovery", "divine plea", "local", bot);
+            return true;
+        }
+    }
+
+    if (healer && guarding && !it->Reserve)
+        return SupportWatch(botAI, bot, enemy, state, post);
+
+    // Bridge reserve healer actively scans all living rear guards/tanks and active
+    // bolt targets on both rear posts, healing the most endangered patient in range+LOS.
+    if (healer && guarding && it->Reserve)
+    {
+        int bestPost = -1;
+        float lowestHp = 90.0f;
+        auto consider = [&](Player* cand, int rp)
+        {
+            if (!cand || !cand->IsAlive() || cand->GetGroup() != bot->GetGroup() || bot->GetDistance(cand) > 40.0f ||
+                !bot->IsWithinLOSInMap(cand))
+                return;
+            if (cand->GetHealthPct() < lowestHp)
+            {
+                lowestHp = cand->GetHealthPct();
+                bestPost = rp;
+            }
+        };
+        for (int rp : {2, 3})
+        {
+            if (!enemies[rp] || state.Dead[rp])
+                continue;
+            if (Spell* inc = enemies[rp]->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+                consider(ObjectAccessor::GetPlayer(*bot, inc->m_targets.GetUnitTargetGUID()), rp);
+            for (auto const& member : state.Team)
+                if (!member.Healer && member.Post == rp)
+                    consider(ObjectAccessor::GetPlayer(*bot, member.Guid), rp);
+        }
+        if (bestPost >= 2)
+            return SupportWatch(botAI, bot, enemies[bestPost], state, bestPost);
+    }
+
+    // Front healers cover whichever front boss's victim is locally within 40y + LOS
+    // (critical during pair-0 tank crossings, when the local tank still holds the peer boss).
+    if (healer && post < 2 && !bot->IsNonMeleeSpellCast(false))
+    {
+        Player* localTank = nullptr;
+        Unit* tankEnemy = nullptr;
+        for (int fp : {post, post ^ 1})
+        {
+            if (!enemies[fp] || state.Dead[fp])
+                continue;
+            Unit* v = enemies[fp]->GetVictim();
+            if (!v || !v->IsPlayer() || !v->IsAlive() || v->ToPlayer()->GetGroup() != bot->GetGroup())
+                continue;
+            if (bot->GetDistance(v) >= 40.0f || !bot->IsWithinLOSInMap(v))
+                continue;
+            if (!localTank || v->GetHealthPct() < localTank->GetHealthPct())
+            {
+                localTank = v->ToPlayer();
+                tankEnemy = enemies[fp];
+            }
+        }
+        if (localTank && localTank->GetHealthPct() < 80.0f)
+        {
+            if (TryTimelyHeal(botAI, bot, localTank, tankEnemy, nullptr))
+                return true;
+
+            if (localTank->GetHealthPct() >= 68.0f && bot->GetPowerPct(POWER_MANA) < 45.0f)
+                for (auto spell : {"flash of light", "penance", "flash heal", "lesser healing wave", "nourish"})
+                    if (botAI->HasSpell(spell) && botAI->CanCastSpell(spell, localTank) &&
+                        botAI->CastSpell(spell, localTank))
+                    {
+                        RaidTrace::Note("support", spell, "primary_efficient", localTank);
+                        return true;
+                    }
+
+            for (auto spell : {"holy light", "penance", "healing wave", "swiftmend", "nourish", "greater heal"})
+                if (botAI->HasSpell(spell) && botAI->CanCastSpell(spell, localTank) &&
+                    botAI->CastSpell(spell, localTank))
+                {
+                    RaidTrace::Note("support", spell, "primary", localTank);
+                    return true;
+                }
+        }
+    }
+
+    if (healer || !bot->IsValidAttackTarget(enemy))
+        return false;
+
+    turn->Focus = true;
+    if (post < 2 && !tank && !held &&
+        std::any_of(state.Team.begin(), state.Team.end(),
+                    [&](auto const& member)
+                    {
+                        if (!member.Tank || member.Post != post)
+                            return false;
+
+                        Player* owner = ObjectAccessor::GetPlayer(*bot, member.Guid);
+                        return owner && owner->IsAlive();
+                    }))
+        return true;
+
+    if (AI_VALUE(Unit*, "current target") != enemy)
+        return Attack(enemy);
+
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // attack
 // ---------------------------------------------------------------------------
@@ -485,6 +1831,7 @@ void JsonAttackAction::Qualify(std::string const qual)
     _nearestDetect = JsonKv(qual, "detect") == "nearest";
     _nearestSelect = JsonKv(qual, "select") == "nearest";
     _sticky = JsonKv(qual, "sticky", "1") != "0";
+    _own = JsonKv(qual, "own") == "1";
     _maxHpPct = (float)std::atof(JsonKv(qual, "maxhp", "0").c_str());
     _maxRange = (float)std::atof(JsonKv(qual, "maxrange", "0").c_str());
 }
@@ -569,9 +1916,24 @@ bool JsonAttackAction::Execute(Event /*event*/)
     if (!target)
         return false;
 
-    // Already on it — yield so lower-priority actions (rotation) run.
-    if (current == target)
+    auto* turn = RaidExecution::Turn::For(bot);
+    if (turn && turn->LocalTank && !turn->Within(target->GetPositionX(), target->GetPositionY(), 12.0f))
+    {
+        RaidTrace::Note("guard", "attack", "remote", target);
         return false;
+    }
+
+    RaidTrace::Note("focus", {}, {}, target);
+    if (current == target)
+    {
+        if (turn && _own)
+        {
+            turn->Focus = true;
+            RaidTrace::Note("duty", "focus", {}, target);
+        }
+        RaidTrace::Note("satisfied", "target", {}, target);
+        return false;
+    }
 
     return Attack(target);
 }
@@ -591,10 +1953,73 @@ void JsonMoveToTargetAction::Qualify(std::string const qual)
     _distance = (float)std::atof(JsonKv(qual, "distance", "0").c_str());
     _thenCsv = JsonKv(qual, "then");
     _waitForCombat = JsonKv(qual, "wait") == "1";
+    _crossGap = JsonKv(qual, "gap") == "1";
     _lastLogMs = 0;
     _reached = false;
     _everReached = false;
     _valid = !(_targetsCsv.empty() && _boss.empty());
+}
+
+bool JsonMoveToTargetAction::CrossGap(Unit* target)
+{
+    uint32 const now = getMSTime();
+    if (_jumpedAt && bot->movespline && !bot->movespline->Finalized() && now - _jumpedAt < 4000)
+        return true;
+
+    float const z = bot->GetPositionZ();
+    float const drop = z - target->GetPositionZ();
+    if (drop < 4.0f || drop > 13.0f)
+        return false;
+
+    if (!_crossing.Ready)
+    {
+        if (_searchedAt && now - _searchedAt < 1500)
+            return false;
+
+        _searchedAt = now;
+        auto height = [&](float x, float y)
+        {
+            return bot->GetMap()->GetHeight(bot->GetPhaseMask(), x, y, z + 2.0f, true, 30.0f);
+        };
+        _crossing = RaidRoute::FindCrossing({bot->GetPositionX(), bot->GetPositionY(), z},
+                                            {target->GetPositionX(), target->GetPositionY(), target->GetPositionZ()},
+                                            height);
+        auto const& lip = _crossing.From;
+        RaidTrace::Note("route", _crossing.Ready ? "lip" : "no gap", {}, target, int(lip.X * 100),
+                        int(lip.Y * 100), int(lip.Z * 100));
+        if (!_crossing.Ready)
+            return false;
+    }
+
+    auto const& from = _crossing.From;
+    auto const& to = _crossing.To;
+    if (now - _searchedAt > 9000)
+    {
+        _crossing = {};
+        return false;
+    }
+
+    if (bot->GetExactDist(from.X, from.Y, from.Z) > 1.25f)
+    {
+        MoveTo(bot->GetMapId(), from.X, from.Y, from.Z, false, false, false, true,
+               MovementPriority::MOVEMENT_COMBAT, true, false, true);
+        return true;
+    }
+
+    if (bot->GetExactDist2d(to.X, to.Y) > 14.0f || !bot->IsWithinLOS(to.X, to.Y, to.Z + 2.0f))
+    {
+        RaidTrace::Note("route", "obstructed", {}, target);
+        _crossing = {};
+        return false;
+    }
+
+    if (JumpTo(bot->GetMapId(), to.X, to.Y, to.Z, MovementPriority::MOVEMENT_COMBAT))
+    {
+        RaidTrace::Note("jump", "issued", {}, target, int(to.X * 100), int(to.Y * 100), int(to.Z * 100));
+        _jumpedAt = now;
+        _crossing = {};
+    }
+    return true;
 }
 
 bool JsonMoveToTargetAction::Execute(Event /*event*/)
@@ -615,6 +2040,8 @@ bool JsonMoveToTargetAction::Execute(Event /*event*/)
     if (epoch != _lastSeenPullEpoch)
     {
         _lastSeenPullEpoch = epoch;
+        _crossing = {};
+        _searchedAt = _jumpedAt = 0;
         _reached = false;
         _everReached = false;
     }
@@ -657,12 +2084,26 @@ bool JsonMoveToTargetAction::Execute(Event /*event*/)
                 bestDist = d;
             }
         }
+        // Named triggers may resolve a target beyond the proximity cache during a crossing.
+        if (!target && _crossGap)
+            for (auto const& token : tokens)
+            {
+                Unit* named = AI_VALUE2(Unit*, "find target", token);
+                if (!named || !named->IsAlive() || named->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE))
+                    continue;
+
+                if (!target || bot->GetExactDist(named) < bot->GetExactDist(target))
+                    target = named;
+            }
     }
     if (!target && !_boss.empty())
         target = AI_VALUE2(Unit*, "find target", _boss);
 
     if (!target)
         return false;
+
+    if (_crossGap && !_reached && CrossGap(target))
+        return true;
 
     float dist3d = bot->GetExactDist(target);
 
@@ -778,6 +2219,9 @@ bool JsonMoveToTargetAction::Execute(Event /*event*/)
                          target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(),
                          false, false, false, /*exact_waypoint=*/true,
                          MovementPriority::MOVEMENT_COMBAT);
+    if (_crossGap && !_waitForCombat)
+        SharePointRoute(bot, target->GetPositionX(), target->GetPositionY(), target->GetPositionZ());
+
     if (!issued && logTick)
         LOG_INFO("playerbots",
                  "[RaidJson][move_to_target] {} MoveTo({}) issued no fresh spline (dist={:.1f}) "
@@ -1301,11 +2745,137 @@ bool JsonTankAddsAction::Execute(Event /*event*/)
 // ---------------------------------------------------------------------------
 // timed_safe_zone  (generic form of HeiganDanceAction)
 // ---------------------------------------------------------------------------
+static Unit* ActFindBoss(PlayerbotAI* botAI, AiObjectContext* context, std::string const& bossName);
+
+bool JsonTimedSafeZoneAction::FindCover(float& x, float& y, float& z)
+{
+    Unit* source = ActFindBoss(botAI, context, _coverSource);
+    if (!source || !source->IsAlive() || !bot->IsInMap(source))
+        return false;
+
+    constexpr float searchRange = 80.0f;
+    constexpr float maxHeightDifference = 5.0f;
+    float best = searchRange;
+    bool found = false;
+    auto const floor = [this](float px, float py, float pz)
+    { return bot->GetMap()->GetHeight(px, py, pz + 2.0f, true, 7.0f); };
+    auto const blocked = [this](RaidRoute::Edge from, RaidRoute::Edge to)
+    {
+        return !bot->GetMap()->isInLineOfSight(from.X, from.Y, from.Z, to.X, to.Y, to.Z, bot->GetPhaseMask(),
+                                               LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::M2);
+    };
+    RaidRoute::Edge const origin{source->GetPositionX(), source->GetPositionY(), source->GetPositionZ()};
+    std::list<WorldObject*> objects;
+    Acore::AllWorldObjectsInRange check(bot, searchRange);
+    Acore::WorldObjectListSearcher<Acore::AllWorldObjectsInRange> searcher(bot, objects, check,
+                                                                           GRID_MAP_TYPE_MASK_GAMEOBJECT);
+    Cell::VisitObjects(bot, searcher, searchRange);
+
+    uint32 visible = 0;
+    // A summoned blocker can predate the marker and outlive the marked player.
+    for (WorldObject* object : objects)
+    {
+        GameObject* block = object->ToGameObject();
+        if (!block || block->GetOwnerGUID() != source->GetGUID() || !block->isSpawned() || !block->m_model ||
+            !block->m_model->isEnabled() || !bot->CanSeeOrDetect(block, false, true) ||
+            std::abs(block->GetPositionZ() - bot->GetPositionZ()) > maxHeightDifference)
+            continue;
+
+        ++visible;
+        RaidRoute::Edge goal;
+        RaidRoute::Edge const center{block->GetPositionX(), block->GetPositionY(), block->GetPositionZ()};
+        if (!RaidRoute::Shadow(origin, center, _coverOffset, bot->GetCollisionHeight(), floor, blocked, goal))
+            continue;
+
+        float const travel = bot->GetExactDist2d(goal.X, goal.Y);
+        if (travel >= best)
+            continue;
+
+        best = travel;
+        x = goal.X;
+        y = goal.Y;
+        z = goal.Z;
+        found = true;
+    }
+
+    if (_blockCount && ((!_coverSeen && visible < _blockCount) || !found))
+        return false;
+
+    // Committing to shelter ends melee on the source, even when the shadow is in reach.
+    if (found && bot->GetVictim() == source && bot->HasUnitState(UNIT_STATE_MELEE_ATTACKING))
+    {
+        bot->AttackStop();
+        RaidTrace::Note("cover_pause", _coverAura, {}, source);
+    }
+
+    if (RaidTrace::Active() && (found || !_coverSeen))
+        RaidTrace::Note("cover", _coverAura, found ? "block" : "fallback", source, int(x * 100), int(y * 100),
+                        int(_tol * 100));
+
+    return found;
+}
+
+bool JsonTimedSafeZoneAction::DynamicCover()
+{
+    auto* turn = RaidExecution::Turn::For(bot);
+    if (!turn || turn->Defending)
+        return false;
+    if (botAI->HasAura(_coverAura, bot))
+    {
+        _coverSeen = true;
+        return false;
+    }
+
+    float x, y, z;
+    bool const shelter = FindCover(x, y, z);
+    if (!shelter)
+    {
+        if (_coverSeen)
+        {
+            RaidTrace::Note("cover_release", _coverAura);
+            return false;
+        }
+
+        auto& coordinator = RaidCoordinatorMgr::instance().GetFor(bot);
+        if (!coordinator.SpreadSlot(bot, _spread, _interval, x, y))
+            return false;
+
+        z = bot->GetMapHeight(x, y, bot->GetPositionZ() + 2.0f, true, 7.0f);
+        if (std::abs(z - bot->GetPositionZ()) > 5.0f)
+            return false;
+        RaidTrace::Note("stage", _coverAura, {}, nullptr, int(x * 100), int(y * 100), int(z * 100));
+    }
+    else
+        _coverSeen = true;
+
+    turn->Defending = true;
+    turn->X = x;
+    turn->Y = y;
+    turn->Radius = _tol;
+    // A rotation attack can re-enable melee even without moving. Leave the healing queue open.
+    if (bot->GetExactDist2d(x, y) <= _tol)
+        return shelter && !botAI->IsHeal(bot);
+
+    bool const issued = MoveTo(bot->GetMapId(), x, y, z, false, false, false, true, MovementPriority::MOVEMENT_COMBAT,
+                               true, false, true);
+    if (issued && shelter)
+        YieldChannelForTransfer(bot);
+    SharePointRoute(bot, x, y, z);
+    return issued || bot->isMoving();
+}
+
 void JsonTimedSafeZoneAction::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
     _zones.clear();
     _pattern.clear();
+    _repeatFrom = static_cast<uint32>(std::strtoul(JsonKv(qual, "repeat", "0").c_str(), nullptr, 10));
+    _coverAura = JsonKv(qual, "cover");
+    _coverSource = JsonKv(qual, "source");
+    _blockCount = uint32(std::atoi(JsonKv(qual, "count", "0").c_str()));
+    _spread = float(std::atof(JsonKv(qual, "spread", "0").c_str()));
+    _coverOffset = static_cast<float>(std::atof(JsonKv(qual, "offset", "0").c_str()));
+    _routeEpoch = RaidJsonMode::instance().PullEpoch();
     _valid = false;
     // A re-qualify (reload with edited params) is a fresh action — drop the clock.
     _phaseStartMs = 0;
@@ -1324,9 +2894,16 @@ void JsonTimedSafeZoneAction::Qualify(std::string const qual)
     std::string tol = JsonKv(qual, "tol", "5.0");
     _tol = (float)std::atof(tol.c_str());
 
+    if (_blockCount)
+    {
+        _tol = 1.0f;
+        _valid = !_coverAura.empty() && _spread > 0.0f && _interval > 0;
+        return;
+    }
+
     // Need an even, non-empty zone list, a pattern, a positive interval, and every
     // pattern index must resolve to a zone we actually have.
-    if (_zones.size() >= 2 && (_zones.size() % 2 == 0) && !_pattern.empty() && _interval > 0)
+    if (_zones.size() >= 2 && (_zones.size() % 2 == 0) && _repeatFrom < _pattern.size() && _interval > 0)
     {
         _valid = true;
         for (uint8 idx : _pattern)
@@ -1355,19 +2932,47 @@ bool JsonTimedSafeZoneAction::Execute(Event /*event*/)
     // longest channel yet sits under any same-phase dormancy. (Mirrors the proven
     // HeiganDanceAction threshold reasoning.)
     constexpr uint32 kStaleGapMs = 30000;
-    bool fresh = (_phaseStartMs == 0);
+    uint32 epoch = RaidJsonMode::instance().PullEpoch();
+    bool fresh = (_phaseStartMs == 0 || _routeEpoch != epoch);
+    _routeEpoch = epoch;
     bool longGap = (_lastSeenMs != 0) && (now - _lastSeenMs > kStaleGapMs);
     if (fresh || longGap)
+    {
         _phaseStartMs = now;
+        _coverSeen = false;
+    }
     _lastSeenMs = now;
+
+    if (_blockCount)
+        return DynamicCover();
 
     // Which eruption are we on, and therefore which zone is safe. Before the first
     // eruption the safe zone is pattern[0]; after it the index walks the pattern.
     uint32 elapsed = now - _phaseStartMs;
     uint32 k = (elapsed < _firstAt) ? 0u : (elapsed - _firstAt) / _interval + 1u;
-    uint8 idx = _pattern[k % _pattern.size()];
+    uint8 idx = _pattern[RaidRoute::Step(k, _pattern.size(), _repeatFrom)];
     float x = _zones[idx * 2];
     float y = _zones[idx * 2 + 1];
+    float z = _z;
+    if (!_coverAura.empty() && k > 0)
+    {
+        if (botAI->HasAura(_coverAura, bot))
+        {
+            _coverSeen = true;
+            return false;
+        }
+
+        bool const found = FindCover(x, y, z);
+        if (_coverSeen && !found)
+        {
+            RaidTrace::Note("cover_release", _coverAura);
+            return false;
+        }
+
+        _coverSeen = found;
+        if (RaidJsonMode::instance().IsTelemetryEnabled())
+            RaidCoordinatorMgr::instance().GetFor(bot).RecordActionOutcome("take_cover", found ? "block" : "fallback");
+    }
 
     // Already on the safe zone.
     if (bot->IsWithinDist2d(x, y, _tol))
@@ -1400,7 +3005,7 @@ bool JsonTimedSafeZoneAction::Execute(Event /*event*/)
         // top relevance and just hands the *rest* of the tick to the rotation.
         // Don't InterruptSpell here -- starting the move already cancels any
         // carried-in cast-time spell, and we want this tick's instant to land.
-        MoveTo(bot->GetMapId(), x, y, _z, false, false, false, false,
+        MoveTo(bot->GetMapId(), x, y, z, false, false, false, false,
                MovementPriority::MOVEMENT_COMBAT);
         return false;
     }
@@ -1409,7 +3014,7 @@ bool JsonTimedSafeZoneAction::Execute(Event /*event*/)
     // and yielding there would let a lower-priority cast halt the bot mid-floor.
     // Holding keeps the dance owning movement until the bot reaches the safe zone.
     bot->CastStop();
-    MoveTo(bot->GetMapId(), x, y, _z, false, false, false, false,
+    MoveTo(bot->GetMapId(), x, y, z, false, false, false, false,
            MovementPriority::MOVEMENT_COMBAT);
     return true;
 }
@@ -1643,12 +3248,75 @@ void JsonCoordinatedCdAction::Qualify(std::string const qual)
 {
     Qualified::Qualify(qual);
     _channel = JsonKv(qual, "channel", "raid_cd");
+    _pressure = JsonKv(qual, "pressure") == "1";
     _spells = JsonSplit(JsonKv(qual, "spells"), ',');
     _targetMode = JsonKv(qual, "target", "self");
     _durationMs = (uint32)std::strtoul(JsonKv(qual, "dur", "10000").c_str(), nullptr, 10);
     _gapMs = (uint32)std::strtoul(JsonKv(qual, "gap", "8000").c_str(), nullptr, 10);
     _autoCancelMs = std::strtoul(JsonKv(qual, "cancel", "0").c_str(), nullptr, 10);
     _callout = JsonKv(qual, "callout");
+}
+
+Unit* JsonCoordinatedCdAction::RecoveryTarget()
+{
+    Group* group = bot->GetGroup();
+    if (!group || !bot->IsInCombat() || bot->HasUnitState(UNIT_STATE_CASTING))
+        return nullptr;
+
+    bool single = _targetMode == "lowest_mana_healer";
+    bool party = _spells.front() == "mana tide totem";
+    float sum = 0.0f;
+    float lowest = 100.0f;
+    unsigned living = 0;
+    unsigned low = 0;
+    Player* target = nullptr;
+    for (ObjectGuid const& id : AI_VALUE(GuidVector, "group members"))
+    {
+        Unit* member = botAI->GetUnit(id);
+        Player* healer = member ? member->ToPlayer() : nullptr;
+        if (!healer || !healer->IsAlive() || !botAI->IsHeal(healer) || !healer->GetMaxPower(POWER_MANA) ||
+            !bot->IsInMap(healer) || bot->GetExactDist(healer) > (party ? 30.0f : 40.0f) ||
+            (party && group->GetMemberGroup(id) != group->GetMemberGroup(bot->GetGUID())))
+            continue;
+
+        float mana = 100.0f * healer->GetPower(POWER_MANA) / healer->GetMaxPower(POWER_MANA);
+        sum += mana;
+        ++living;
+        low += mana < 60.0f;
+        if (mana < lowest && (!single || (!botAI->HasAura("innervate", healer) && bot->IsWithinLOSInMap(healer))))
+        {
+            target = healer;
+            lowest = mana;
+        }
+    }
+
+    if (!living || !target)
+        return nullptr;
+
+    float mean = sum / living;
+    uint32 now = getMSTime();
+    uint32 epoch = RaidJsonMode::instance().PullEpoch();
+    if (_manaEpoch != epoch || !_sampleMs || now - _sampleMs > 15000)
+    {
+        _sampleMs = now;
+        _manaEpoch = epoch;
+        _meanMana = mean;
+        _drain = 0.0f;
+    }
+    else if (now - _sampleMs >= 3000)
+    {
+        _drain = (_meanMana - mean) * 1000.0f / (now - _sampleMs);
+        _meanMana = mean;
+        _sampleMs = now;
+    }
+
+    bool needed = RaidExecution::Pressure(lowest, mean, _drain, low, living, single);
+    RaidTrace::Note("pressure", _spells.front(), needed ? "needed" : "wait", target, int(lowest * 10), int(mean * 10),
+                    int(_drain * 100));
+    if (!needed)
+        return nullptr;
+
+    return single ? target : bot;
 }
 
 bool JsonCoordinatedCdAction::Execute(Event /*event*/)
@@ -1672,6 +3340,18 @@ bool JsonCoordinatedCdAction::Execute(Event /*event*/)
 
     RaidCoordinator& coord = RaidCoordinatorMgr::instance().GetFor(bot);
     std::string const actKey = "coordinated_cd:" + _channel;
+    if (_pressure)
+    {
+        if (auto* turn = RaidExecution::Turn::For(bot))
+            turn->Recovery = true;
+
+        uint32 sid = context->GetValue<uint32>("spell id", _spells.front())->Get();
+        if (!sid || bot->GetSpellHistory()->HasCooldown(sid))
+        {
+            RaidTrace::Note("recovery", _spells.front(), sid ? "cooldown" : "unknown");
+            return false;
+        }
+    }
 
     if (!coord.IsCooldownChannelAvailable(_channel, bot->GetGUID(), _gapMs))
     {
@@ -1680,7 +3360,20 @@ bool JsonCoordinatedCdAction::Execute(Event /*event*/)
     }
 
     Unit* targetUnit = bot;
-    if (_targetMode == "maintank")
+    if (_pressure)
+    {
+        targetUnit = RecoveryTarget();
+        if (!targetUnit)
+            return false;
+
+        if (auto* turn = RaidExecution::Turn::For(bot); turn && _targetMode == "lowest_mana_healer")
+        {
+            turn->AllowHealerRecovery = true;
+            turn->ChannelName = _channel;
+            turn->Gap = _gapMs;
+        }
+    }
+    else if (_targetMode == "maintank")
         targetUnit = AI_VALUE(Unit*, "main tank");
     else if (_targetMode == "lowest_tank")
         targetUnit = ActFindLowestGroupMember(botAI, context, true, "", true, 40.0f);
@@ -2044,6 +3737,26 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
         return false;
     }
 
+    if (auto* turn = RaidExecution::Turn::For(bot);
+        turn && turn->LocalTank && _targetSpec == "boss" &&
+        !turn->Within(target->GetPositionX(), target->GetPositionY(), 12.0f))
+    {
+        RaidTrace::Note("guard", chosenSpell, "remote pickup", target);
+        return false;
+    }
+
+    bool const pickup = _targetSpec == "boss" && RaidExecution::IsTaunt(chosenSpell);
+    auto* route = RaidExecution::Turn::For(bot);
+    bool const travelling = route && route->Travel;
+    if (travelling && !pickup)
+        return false;
+
+    if (pickup && coord.ProtectsVictim(botAI, target))
+    {
+        RaidTrace::Note("guard", chosenSpell, "confirmed handoff", target);
+        return false;
+    }
+
     // An inactive boss can still have a victim. Don't claim a rescue slot or chase it through an add phase.
     if (_targetSpec == "boss" && !bot->IsValidAttackTarget(target))
     {
@@ -2063,7 +3776,21 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
     }
 
     bool const controlling = _targetSpec == "controlled_teammate";
-    std::string const controlKey = controlling && !_claimSlot.empty() ? _claimSlot + ":" + target->GetName() : "";
+    bool const approaching = _moveToRange && _maxRange > 0.0f && bot->GetExactDist2d(target) > _maxRange;
+    // A corpse can be in range but hidden by terrain. Preserve the druid's form and let
+    // a peer with sight respond. A real approach or pending cast still owns the corpse.
+    if (wantDead && !approaching && _spells.size() == 1 && ActIEquals(chosenSpell, "rebirth") &&
+        !bot->IsWithinLOSInMap(target, VMAP::ModelIgnoreFlags::M2))
+    {
+        if (!_claimSlot.empty())
+            coord.ReleaseSlot(_claimSlot + ":" + target->GetName(), bot->GetGUID());
+
+        RaidTrace::Note("guard", chosenSpell, "corpse out of sight", target);
+        coord.RecordActionOutcome(actKey, "no_los");
+        return false;
+    }
+
+    std::string commitKey = controlling && !_claimSlot.empty() ? _claimSlot + ":" + target->GetName() : "";
     if (!_claimSlot.empty() && !controlling)
     {
         // Never steal a shared claim slot (e.g. Battle Rez / Hand of Freedom / Taunt)
@@ -2100,15 +3827,26 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
             if (Group* grp = bot->GetGroup())
                 slotKey = _claimSlot + ":g" + std::to_string(grp->GetMemberGroup(target->GetGUID()));
         }
-        if (!coord.TryClaimSlot(slotKey, bot->GetGUID(), _claimTtlMs, 1, bot->GetName(), chosenSpell))
+        // An approach is not a commitment. All rescue triggers share one lease per enemy.
+        if (pickup)
+            commitKey = "taunt:" + target->GetGUID().ToString();
+
+        if (pickup ? !coord.IsSlotAvailable(commitKey, ObjectGuid::Empty, 1)
+                   : !coord.TryClaimSlot(slotKey, bot->GetGUID(), _claimTtlMs, 1, bot->GetName(), chosenSpell))
         {
+            if (pickup)
+                RaidTrace::Note("busy", commitKey, {}, target);
+
             coord.RecordActionOutcome(actKey, "slot_busy");
             return false;
         }
     }
 
-    if (_moveToRange && _maxRange > 0.0f && bot->GetExactDist2d(target) > _maxRange)
+    if (approaching)
     {
+        if (travelling)
+            return false;
+
         coord.RecordActionOutcome(actKey, "moving_to_range");
         return MoveNear(target, std::max(5.0f, _maxRange - 3.0f), MovementPriority::MOVEMENT_COMBAT);
     }
@@ -2143,7 +3881,7 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
 
         // If this is a Battle Rez (`dead_*`) or off-CD emergency cast and we're mid-cast
         // on a different filler spell, cancel it so Rebirth / Taunt fires immediately!
-        if (bot->HasUnitState(UNIT_STATE_CASTING))
+        if (!travelling && bot->HasUnitState(UNIT_STATE_CASTING))
         {
             uint32 sid = context->GetValue<uint32>("spell id", sp)->Get();
             SpellInfo const* sinfo = sid ? sSpellMgr->GetSpellInfo(sid) : nullptr;
@@ -2158,9 +3896,15 @@ bool JsonCastOnUnitAction::Execute(Event /*event*/)
         }
         if (botAI->CastSpell(sp, target))
         {
-            // Map updates are serial. A failed short-range stun must not lock out a mage's sheep.
-            if (!controlKey.empty())
-                coord.TryClaimSlot(controlKey, bot->GetGUID(), controlTtl, 1, bot->GetName(), sp);
+            // The map serializes dispatch. Neither a failed control nor a failed taunt owns its target.
+            // An instant cast can finish without landing. Allow one short propagation window
+            // for a victim update, then let a backup answer a still-active rescue trigger.
+            if (pickup && target->GetVictim() != bot &&
+                !target->HasAuraTypeWithCaster(SPELL_AURA_MOD_TAUNT, bot->GetGUID()))
+                controlTtl = std::min(controlTtl, 150u);
+
+            if (!commitKey.empty())
+                coord.TryClaimSlot(commitKey, bot->GetGUID(), controlTtl, 1, bot->GetName(), sp);
 
             coord.RecordActionOutcome(actKey, "ok");
             return true;
@@ -2181,6 +3925,8 @@ void JsonCharmAndCastAction::Qualify(std::string const qual)
     _addLower = ActToLower(_add);
     _charmSpell = JsonKv(qual, "charm", "mind control");
     _petSpell = JsonKv(qual, "petspell");
+    _sequence = JsonKv(qual, "sequence") == "1";
+    _protect = JsonKv(qual, "protect");
     _petSpellIsId = ActIsDigits(_petSpell);
     _petSpellId = _petSpellIsId ? (uint32)std::strtoul(_petSpell.c_str(), nullptr, 10) : 0;
     _targetSpec = JsonKv(qual, "target", "boss");
@@ -2253,6 +3999,8 @@ bool JsonCharmAndCastAction::Execute(Event /*event*/)
             return true; // hold channel briefly
 
         uint32 spellId = ResolvePetSpellId(charm, castTarget);
+        RaidTrace::Note("control", _petSpell, {}, charm, spellId);
+        RaidTrace::Note("pet_target", _petSpell, {}, castTarget, spellId);
         if (!spellId)
         {
             coord.RecordActionOutcome(actKey, "pet_spell_not_found");
@@ -2269,17 +4017,36 @@ bool JsonCharmAndCastAction::Execute(Event /*event*/)
             return true; // keep channeling Mind Control; do NOT yield to DPS spells!
         }
 
+        if (!_protect.empty() && !botAI->HasAura(_protect, charm))
+        {
+            RaidTrace::Note("guard", _petSpell, "missing protection", charm);
+            return true;
+        }
+
         // In range! Cast the pet ability (self-centered AoE like Widow's Embrace or targeted spell)
         if (!charm->GetSpellHistory()->HasCooldown(spellId))
         {
+            ObjectGuid const holder = charm->GetGUID();
+            ObjectGuid const enemy = castTarget->GetGUID();
+            RaidTrace::Note("pet_attempt", _petSpell, "direct", castTarget, spellId);
             SpellCastResult res = charm->CastSpell(castTarget, spellId, false);
-            if (res != SPELL_CAST_OK)
+            if (!_sequence && res != SPELL_CAST_OK)
+            {
+                RaidTrace::Note("pet_attempt", _petSpell, "self", charm, spellId);
                 res = charm->CastSpell(charm, spellId, false);
-            if (res != SPELL_CAST_OK)
+            }
+            if (!_sequence && res != SPELL_CAST_OK)
+            {
+                RaidTrace::Note("pet_attempt", _petSpell, "triggered", castTarget, spellId);
                 res = charm->CastSpell(castTarget, spellId, true);
+            }
 
+            RaidTrace::Note("pet_result", _petSpell, {}, nullptr, spellId, res);
             if (res == SPELL_CAST_OK)
             {
+                if (!_protect.empty())
+                    coord.RecordHandoff(enemy, holder, bot->GetGUID(), _protect, _claimTtlMs);
+
                 // Lock out starting a NEW charm on this add type for _claimTtlMs
                 // (even by this same bot!) so one pre_cast_window never chain-sacrifices
                 // multiple adds (e.g. all 4 Faerlina Worshippers in one window).
@@ -2294,6 +4061,18 @@ bool JsonCharmAndCastAction::Execute(Event /*event*/)
                 coord.RecordActionOutcome(actKey, "pet_cast_failed");
             }
         }
+        else
+        {
+            RaidTrace::Note("pet_cooldown", _petSpell, {}, charm, spellId);
+            if (_sequence)
+            {
+                if (auto* turn = RaidExecution::Turn::For(bot))
+                    turn->Channel = true;
+
+                return false;
+            }
+        }
+
         return true;
     }
 

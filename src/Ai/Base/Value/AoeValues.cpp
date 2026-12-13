@@ -5,47 +5,87 @@
  */
 
 #include "AoeValues.h"
+
+#include <map>
+#include <utility>
+#include <vector>
+
 #include "Playerbots.h"
 #include "ServerFacade.h"
 #include "SpellAuraEffects.h"
 
+namespace
+{
+struct DensityTarget
+{
+    ObjectGuid Guid;
+    float X;
+    float Y;
+    float Size;
+
+    bool operator==(DensityTarget const&) const = default;
+};
+
+struct DensityResult
+{
+    std::vector<DensityTarget> Targets;
+    float Diameter = 0.0f;
+    GuidVector Group;
+};
+
 GuidVector FindMaxDensity(Player* bot)
 {
     PlayerbotAI* botAI = GET_PLAYERBOT_AI(bot);
-    GuidVector units = *botAI->GetAiObjectContext()->GetValue<GuidVector>("possible targets");
+    GuidVector const units = *botAI->GetAiObjectContext()->GetValue<GuidVector>("possible targets");
+    if (units.empty())
+        return {};
 
-    std::map<ObjectGuid, GuidVector> groups;
-    uint32 maxCount = 0;
-    ObjectGuid maxGroup;
-    for (GuidVector::iterator i = units.begin(); i != units.end(); ++i)
+    // Count and position are requested repeatedly during crowd control selection.
+    // Always resolve live targets. Only reuse the 2D calculation for identical
+    // inputs to WorldObject::GetDistance2d, including order for ties and duplicates.
+    std::vector<DensityTarget> targets;
+    std::vector<Unit*> resolved;
+    targets.reserve(units.size());
+    resolved.reserve(units.size());
+    for (ObjectGuid guid : units)
     {
-        Unit* unit = botAI->GetUnit(*i);
-        if (!unit)
-            continue;
-
-        for (GuidVector::iterator j = units.begin(); j != units.end(); ++j)
+        if (Unit* unit = botAI->GetUnit(guid))
         {
-            Unit* other = botAI->GetUnit(*j);
-            if (!other)
-                continue;
-
-            float d = ServerFacade::instance().GetDistance2d(unit, other);
-            if (ServerFacade::instance().IsDistanceLessOrEqualThan(d, sPlayerbotAIConfig.AoeRadius * 2))
-                groups[*i].push_back(*j);
-        }
-
-        if (maxCount < groups[*i].size())
-        {
-            maxCount = groups[*i].size();
-            maxGroup = *i;
+            targets.push_back({guid, unit->GetPositionX(), unit->GetPositionY(), unit->GetObjectSize()});
+            resolved.push_back(unit);
         }
     }
 
-    if (!maxCount)
-        return GuidVector();
+    static thread_local DensityResult last;
+    float const diameter = sPlayerbotAIConfig.AoeRadius * 2;
+    if (last.Diameter == diameter && last.Targets == targets)
+        return last.Group;
 
-    return groups[maxGroup];
+    // Keep both directions. Rounding near the boundary can depend on the
+    // order in which the two object sizes are subtracted.
+    ServerFacade& facade = ServerFacade::instance();
+    std::map<ObjectGuid, GuidVector> groups;
+    GuidVector* best = nullptr;
+    for (size_t i = 0; i < resolved.size(); ++i)
+    {
+        GuidVector& group = groups[targets[i].Guid];
+        for (size_t j = 0; j < resolved.size(); ++j)
+        {
+            float const distance = facade.GetDistance2d(resolved[i], resolved[j]);
+            if (facade.IsDistanceLessOrEqualThan(distance, diameter))
+                group.push_back(targets[j].Guid);
+        }
+
+        if (!best || group.size() > best->size())
+            best = &group;
+    }
+
+    last.Targets = std::move(targets);
+    last.Diameter = diameter;
+    last.Group = best ? std::move(*best) : GuidVector{};
+    return last.Group;
 }
+}  // namespace
 
 WorldLocation AoePositionValue::Calculate()
 {

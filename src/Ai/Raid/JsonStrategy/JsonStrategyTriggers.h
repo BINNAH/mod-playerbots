@@ -47,6 +47,7 @@ private:
     float       _hpAbove = 0.0f;
     bool        _checkHpBelow = false;
     bool        _checkHpAbove = false;
+    int         _attackable = -1;
     bool        _checkBossVictim = false;
     bool        _requireBossVictim = false;
     int32       _elapsedBelowMs = -1;
@@ -124,6 +125,7 @@ public:
 
 private:
     std::vector<std::string> _otherTokens;
+    bool _membersOnly = false;
     float _below = 100.0f;
     float _margin = 0.0f;
 };
@@ -147,6 +149,8 @@ private:
 };
 
 // Shape "manual_engage": fires while `.rjson pull` is active, optionally gated by role, split, add, range.
+bool JsonDutyHolder(Player* bot, std::string const& role, int post, int posts);
+
 class JsonManualEngageTrigger : public Trigger, public Qualified
 {
 public:
@@ -236,6 +240,7 @@ private:
     std::string _aura;
     bool        _auraIsId = false;
     uint32      _auraId = 0;
+    std::vector<uint32> _namedAuraIds;
     bool        _present = true;
     uint32      _minStacks = 1;
     std::string _split;

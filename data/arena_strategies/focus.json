@@ -1,0 +1,37 @@
+{
+  "_global": { "wounded": 50, "distance": 1, "stickiness": 10, "assist": 12 },
+  "classes": {
+    "warrior": { "distance": 1.6 },
+    "rogue": { "distance": 1.4 },
+    "priest": { "assist": 22 }
+  },
+  "compositions": {
+    "roguemage": { "assist": 28 },
+    "warpal": { "stickiness": 14 }
+  },
+  "matchups": {},
+  "pillars": {
+    "559": [
+      [4029.1, 2936.3, 6.6],
+      [4055.9, 2889.7, 7.0],
+      [4058.3, 2952.4, 7.0],
+      [4082.8, 2905.1, 7.0]
+    ]
+  },
+  "pressure": {
+    "_global": {
+      "enabled": false,
+      "contact": 6,
+      "step": 8,
+      "max_partner_distance": 36,
+      "peel_distance": 6,
+      "repeat_ms": 2400
+    },
+    "classes": {
+      "druid": { "enabled": true, "use_pillars": true },
+      "mage": { "ranged_threat": true }
+    },
+    "compositions": {},
+    "matchups": {}
+  }
+}

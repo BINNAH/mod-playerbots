@@ -84,6 +84,9 @@ void ShamanNonCombatStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
 {
     NonCombatStrategy::InitTriggers(triggers);
 
+    triggers.push_back(new TriggerNode("party member burst", {NextAction("riptide on party", 33.0f),
+                                                              NextAction("lesser healing wave on party", 32.0f)}));
+
     // Totemic Recall
     triggers.push_back(new TriggerNode("totemic recall", { NextAction("totemic recall", 60.0f) }));
 

@@ -5,9 +5,11 @@
  */
 
 #include "Playerbots.h"
+#include "AllCreatureScript.h"
 #include "BattleGroundTactics.h"
 #include "BattlefieldScript.h"
 #include "Channel.h"
+#include "CharmInfo.h"
 #include "CheckMountStateAction.h"
 #include "Config.h"
 #include "BuiltInConfig.h"
@@ -19,6 +21,7 @@
 #include "GatherNodeMgr.h"
 #include "GlobalScript.h"
 #include "GuildTaskMgr.h"
+#include "Pet.h"
 #include "PlayerScript.h"
 #include "PlayerbotAIConfig.h"
 #include "PlayerbotCommandScript.h"
@@ -29,6 +32,7 @@
 #include "ScriptMgr.h"
 #include "ServerScript.h"
 #include "SessionScript.h"
+#include "SpellMgr.h"
 #include "WorldScript.h"
 #include "cmath"
 #include "EmblemVendorCache.h"
@@ -636,8 +640,43 @@ void AddSC_npc_trophy_keeper();
 void AddSC_npc_gimped_enchanter();
 void AddRaidJsonStrategyCommandScripts();
 
+class PlayerbotGuardianScript final : public AllCreatureScript
+{
+public:
+    PlayerbotGuardianScript() : AllCreatureScript("PlayerbotGuardianScript") {}
+
+    void OnCreatureAddWorld(Creature* unit) override
+    {
+        // Both wolves have their own action bar. Leave threat control to the raid tanks.
+        constexpr uint32 SPELL_TWIN_HOWL = 58857;
+        if (unit->GetEntry() != NPC_FERAL_SPIRIT || !unit->GetMap()->IsRaid())
+            return;
+
+        Unit* summoner = unit->GetOwner();
+        Player* owner = summoner ? summoner->ToPlayer() : nullptr;
+        if (!owner || !GET_PLAYERBOT_AI(owner) || !owner->GetGroup())
+            return;
+
+        CharmInfo* charm = unit->GetCharmInfo();
+        SpellInfo const* howl = sSpellMgr->GetSpellInfo(SPELL_TWIN_HOWL);
+        if (!charm || !howl)
+            return;
+
+        if (Pet* pet = unit->ToPet())
+            pet->ToggleAutocast(howl, false);
+        else
+            charm->ToggleCreatureAutocast(howl, false);
+
+        charm->SetSpellAutocast(howl, false);
+    }
+};
+
+void AddRaidPressureScript();
+
 void AddPlayerbotsScripts()
 {
+    AddRaidPressureScript();
+    new PlayerbotGuardianScript();
     new PlayerbotsBattlefieldScript();
     new PlayerbotsDatabaseScript();
     new PlayerbotsPlayerScript();

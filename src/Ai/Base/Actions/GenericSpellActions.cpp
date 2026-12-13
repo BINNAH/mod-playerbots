@@ -15,6 +15,9 @@
 #include "Player.h"
 #include "PlayerbotAI.h"
 #include "Playerbots.h"
+#include "RaidCoordinator.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 #include "ServerFacade.h"
 #include "WorldPacket.h"
 #include <ctime>
@@ -177,7 +180,25 @@ bool CastSpellAction::Execute(Event /*event*/)
         return botAI->CastSpell(castId, bot);
     }
 
-    return botAI->CastSpell(spell, GetTarget());
+    Unit* target = GetTarget();
+    if (auto* turn = RaidExecution::Turn::For(bot);
+        turn && turn->Coordinating && target && RaidExecution::IsTaunt(spell))
+    {
+        if (turn->LocalTank && !turn->Within(target->GetPositionX(), target->GetPositionY(), 12.0f))
+        {
+            RaidTrace::Note("guard", spell, "remote taunt", target);
+            return false;
+        }
+
+        if (RaidCoordinatorMgr::instance().GetFor(bot).ProtectsVictim(botAI, target))
+        {
+            RaidTrace::Note("guard", spell, "confirmed handoff", target);
+            return false;
+        }
+    }
+
+    RaidTrace::Note("intent", spell, {}, target);
+    return botAI->CastSpell(spell, target);
 }
 
 bool CastKnockbackSpellAction::IsBlocked(Player* bot, uint32 noKnockbackGlyph)

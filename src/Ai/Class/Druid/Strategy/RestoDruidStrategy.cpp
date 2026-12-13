@@ -5,7 +5,63 @@
  */
 
 #include "RestoDruidStrategy.h"
+
+#include "ArenaFocus.h"
+#include "ArenaPillar.h"
+#include "BattleGroundTactics.h"
+#include "DruidActions.h"
+#include "Multiplier.h"
 #include "Playerbots.h"
+#include "ReachTargetActions.h"
+
+namespace
+{
+bool UsesArenaEscape(Player* bot) { return bot->InArena() && ArenaFocus::SettingsFor(bot).Enabled; }
+
+class ArenaDruidMultiplier : public Multiplier
+{
+public:
+    explicit ArenaDruidMultiplier(PlayerbotAI* ai) : Multiplier(ai, "arena druid") {}
+
+    float GetValue(Action* action) override
+    {
+        // The attacker DoT can bypass the usual healer DPS prerequisite to leave Tree of Life.
+        if (bot->GetShapeshiftForm() == FORM_TREE &&
+            (dynamic_cast<CastMoonfireOnAttackerAction*>(action) || dynamic_cast<CastMoonfireAction*>(action)))
+            return 0.0f;
+
+        // Do not walk back into a ranged opponent's sight to start a damage cast.
+        if ((dynamic_cast<ReachSpellAction*>(action) || dynamic_cast<ArenaTactics*>(action)) &&
+            ArenaCover::SeekCover(bot, ArenaFocus::Observe(bot)))
+            return 0.0f;
+
+        return 1.0f;
+    }
+};
+}  // namespace
+
+void ArenaDruidStrategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
+{
+    if (UsesArenaEscape(botAI->GetBot()))
+        multipliers.push_back(new ArenaDruidMultiplier(botAI));
+}
+
+void ArenaDruidStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
+{
+    if (!UsesArenaEscape(botAI->GetBot()))
+        return;
+
+    // Losing an enemy target can switch engines behind a pillar. Keep the same priorities in both.
+    triggers.push_back(new TriggerNode(
+        "arena lost healing angle",
+        {NextAction("arena recover angle", ACTION_INTERRUPT + 1), NextAction("travel form", ACTION_MOVE + 2.6f)}));
+    triggers.push_back(new TriggerNode("arena exposed", {NextAction("arena pillar", ACTION_MOVE + 2.8f),
+                                                         NextAction("travel form", ACTION_MOVE + 2.6f)}));
+    triggers.push_back(new TriggerNode("arena leave travel", {NextAction("cancel travel form", ACTION_DISPEL + 9)}));
+    triggers.push_back(new TriggerNode("arena pre-hot", {NextAction("rejuvenation blanket", ACTION_HIGH + 3)}));
+    triggers.push_back(new TriggerNode("arena melee pressure", {NextAction("arena escape", ACTION_MOVE + 2.5f),
+                                                                NextAction("rejuvenation", ACTION_HIGH + 2.0f)}));
+}
 
 RestoDruidStrategy::RestoDruidStrategy(PlayerbotAI* botAI) : GenericDruidStrategy(botAI)
 {
@@ -81,8 +137,8 @@ void RestoDruidStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
     triggers.push_back(
         new TriggerNode("medium mana", { NextAction("innervate", 25.0f) }));
 
-    triggers.push_back(new TriggerNode("enemy too close for spell",
-                                       { NextAction("flee", 39.0f) }));
+    if (!UsesArenaEscape(botAI->GetBot()))
+        triggers.push_back(new TriggerNode("enemy too close for spell", {NextAction("flee", 39.0f)}));
 }
 
 void DruidTranquilityStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)

@@ -14,7 +14,8 @@
 #define _PLAYERBOT_JSONSTRATEGYACTIONS_H
 
 #include "AttackAction.h"           // AttackAction (-> MovementAction)
-#include "MovementActions.h"        // RotateAroundTheCenterPointAction, MoveInsideAction
+#include "MovementActions.h"
+#include "RaidRoute.h"
 #include "NamedObjectContext.h"     // Qualified
 
 #include <cstdint>
@@ -114,8 +115,41 @@ public:
 private:
     bool _valid = false;
     bool _hold = false;
+    bool _defend = false;
+    bool _localTank = false;
+    bool _circle = false;
+    float _centerX = 0.0f;
+    float _centerY = 0.0f;
+    int _post = 0;
+    int _posts = 0;
+    std::string _roster;
+    bool _handoff = false;
+    bool _atPeer = false;
+    bool _reached = false;
+    uint32 _epoch = 0;
+    float _peerX = 0.0f;
+    float _peerY = 0.0f;
+    float _peerZ = 0.0f;
     bool _hasZ = false;  // explicit anchor z (elevated platforms) -> 3D move, not floor-z
     float _z = 0.0f;
+};
+
+class JsonRelayAction final : public AttackAction, public Qualified
+{
+public:
+    explicit JsonRelayAction(PlayerbotAI* ai) : AttackAction(ai, "json relay") {}
+
+    void Qualify(std::string const qual) override;
+    bool Execute(Event event) override;
+    bool isUseful() override { return (_names.size() == 2 || _names.size() == 4) && _limit; }
+    std::string const getName() override { return "json relay::" + qualifier; }
+
+private:
+    std::vector<std::string> _names;
+    unsigned _limit = 0;
+    float _watchX[2]{};
+    float _watchY[2]{};
+    float _watchZ = 0.0f;
 };
 
 // Shape "spread": move away from the nearest OTHER ranged/healer within `radius`
@@ -200,6 +234,7 @@ private:
     std::string _boss;
     bool _nearestDetect = false;  // scan nearby NPCs (off-threat) vs the threat list
     bool _nearestSelect = false;  // pick the closest match vs the lowest-health match
+    bool _own = false;
     bool _sticky = true;          // 0 = re-pick best every tick (tank swap on Magnetic Pull)
     float _maxHpPct = 0.0f;       // 0 = no filter; else only targets at/below this HP%
     float _maxRange = 0.0f;       // 0 = no filter; else only targets within this distance
@@ -263,6 +298,11 @@ private:
     std::string _boss;
     bool _nearestDetect = true;  // default proximity scan (works pre-threat, the pull)
     bool _waitForCombat = false;
+    bool _crossGap = false;
+    RaidRoute::Crossing _crossing;
+    uint32 _jumpedAt = 0;
+    uint32 _searchedAt = 0;
+    bool CrossGap(Unit* target);
     float _distance = 0.0f;
     bool _valid = false;
     bool _reached = false;       // per-bot latch: reached the add once -> hand off to C++
@@ -429,6 +469,16 @@ public:
 private:
     std::vector<float> _zones;     // flat x,y pairs
     std::vector<uint8> _pattern;   // safe-zone index per eruption
+    uint32 _repeatFrom = 0;
+    std::string _coverAura;
+    std::string _coverSource;
+    float _coverOffset = 0.0f;
+    uint32 _routeEpoch = 0;
+    bool _coverSeen = false;
+    uint32 _blockCount = 0;
+    float _spread = 0.0f;
+    bool DynamicCover();
+    bool FindCover(float& x, float& y, float& z);
     float _z = 0.0f;
     uint32 _firstAt = 0;
     uint32 _interval = 0;
@@ -477,6 +527,12 @@ public:
     std::string const& GetChannel() const { return _channel; }
 
 private:
+    Unit* RecoveryTarget();
+    bool _pressure = false;
+    uint32 _manaEpoch = 0;
+    uint32 _sampleMs = 0;
+    float _meanMana = 0.0f;
+    float _drain = 0.0f;
     std::string _channel;
     std::vector<std::string> _spells;
     std::string _targetMode;
@@ -537,6 +593,8 @@ private:
     std::string _addLower;
     std::string _charmSpell;
     std::string _petSpell;
+    bool _sequence = false;
+    std::string _protect;
     bool   _petSpellIsId = false;
     uint32 _petSpellId = 0;
     std::string _targetSpec;

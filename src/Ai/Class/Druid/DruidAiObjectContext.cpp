@@ -5,6 +5,9 @@
  */
 
 #include "DruidAiObjectContext.h"
+
+#include "ArenaEscape.h"
+#include "ArenaPillar.h"
 #include "BalanceDruidStrategy.h"
 #include "BearDruidStrategy.h"
 #include "CatDruidStrategy.h"
@@ -25,6 +28,7 @@ public:
     DruidStrategyFactoryInternal()
     {
         creators["nc"] = &DruidStrategyFactoryInternal::nc;
+        creators["arena druid"] = &DruidStrategyFactoryInternal::ArenaDruid;
         creators["pull"] = &DruidStrategyFactoryInternal::pull;
         creators["aoe"] = &DruidStrategyFactoryInternal::aoe;
         creators["cure"] = &DruidStrategyFactoryInternal::cure;
@@ -40,6 +44,7 @@ public:
 
 private:
     static Strategy* nc(PlayerbotAI* botAI) { return new GenericDruidNonCombatStrategy(botAI); }
+    static Strategy* ArenaDruid(PlayerbotAI* ai) { return new ArenaDruidStrategy(ai); }
     static Strategy* pull(PlayerbotAI* botAI) { return new DruidPullStrategy(botAI); }
     static Strategy* aoe(PlayerbotAI* botAI) { return new DruidAoeStrategy(botAI); }
     static Strategy* cure(PlayerbotAI* botAI) { return new DruidCureStrategy(botAI); }
@@ -74,11 +79,48 @@ private:
     static Strategy* resto(PlayerbotAI* botAI) { return new RestoDruidStrategy(botAI); }
 };
 
+class ArenaPreHotTrigger : public BlanketHotTrigger
+{
+public:
+    explicit ArenaPreHotTrigger(PlayerbotAI* ai) : BlanketHotTrigger(ai, "arena pre-hot", "rejuvenation") {}
+
+    bool IsActive() override
+    {
+        auto const view = ArenaFocus::Observe(bot);
+        return ArenaCover::Enabled(view) && !view.Caster && view.Partner && view.Partner->IsAlive() &&
+               bot->GetShapeshiftForm() != FORM_TRAVEL && !ArenaCover::Casting(bot) &&
+               !botAI->HasAura("rejuvenation", view.Partner, false, true) && GetTarget() == view.Partner;
+    }
+};
+
+class ArenaLeaveTravelTrigger : public Trigger
+{
+public:
+    explicit ArenaLeaveTravelTrigger(PlayerbotAI* ai) : Trigger(ai, "arena leave travel") {}
+
+    bool IsActive() override
+    {
+        if (bot->GetShapeshiftForm() != FORM_TRAVEL || bot->HasUnitState(UNIT_STATE_CONTROLLED))
+            return false;
+
+        auto const view = ArenaFocus::Observe(bot);
+        return view.Settings.Enabled &&
+               (!bot->isMoving() || botAI->IsMovementImpaired(bot) || bot->GetHealthPct() < 65.0f ||
+                (!ArenaCover::NeedsAngle(bot, view) &&
+                 (!view.Caster || (view.Partner && view.Partner->IsAlive() && view.Partner->GetHealthPct() < 80.0f))));
+    }
+};
+
 class DruidTriggerFactoryInternal : public NamedObjectContext<Trigger>
 {
 public:
     DruidTriggerFactoryInternal()
     {
+        creators["arena melee pressure"] = &DruidTriggerFactoryInternal::ArenaPressure;
+        creators["arena exposed"] = &DruidTriggerFactoryInternal::ArenaExposed;
+        creators["arena lost healing angle"] = &DruidTriggerFactoryInternal::LostAngle;
+        creators["arena leave travel"] = &DruidTriggerFactoryInternal::ArenaLeaveTravel;
+        creators["arena pre-hot"] = &DruidTriggerFactoryInternal::ArenaPreHot;
         creators["clearcasting"] = &DruidTriggerFactoryInternal::clearcasting;
         creators["thorns"] = &DruidTriggerFactoryInternal::thorns;
         creators["thorns on party"] = &DruidTriggerFactoryInternal::thorns_on_party;
@@ -166,6 +208,11 @@ private:
     static Trigger* hibernate(PlayerbotAI* botAI) { return new HibernateTrigger(botAI); }
     static Trigger* bear_form(PlayerbotAI* botAI) { return new BearFormTrigger(botAI); }
     static Trigger* cat_form(PlayerbotAI* botAI) { return new CatFormTrigger(botAI); }
+    static Trigger* ArenaPressure(PlayerbotAI* ai) { return new ArenaPressureTrigger(ai); }
+    static Trigger* ArenaExposed(PlayerbotAI* ai) { return new ArenaCover::ExposedTrigger(ai); }
+    static Trigger* LostAngle(PlayerbotAI* ai) { return new ArenaCover::LostAngleTrigger(ai); }
+    static Trigger* ArenaLeaveTravel(PlayerbotAI* ai) { return new ArenaLeaveTravelTrigger(ai); }
+    static Trigger* ArenaPreHot(PlayerbotAI* ai) { return new ArenaPreHotTrigger(ai); }
     static Trigger* tree_form(PlayerbotAI* botAI) { return new TreeFormTrigger(botAI); }
     static Trigger* bash_on_enemy_healer(PlayerbotAI* botAI) { return new BashInterruptEnemyHealerSpellTrigger(botAI); }
     static Trigger* party_member_remove_curse(PlayerbotAI* botAI) { return new DruidPartyMemberRemoveCurseTrigger(botAI); }
@@ -216,6 +263,9 @@ public:
         creators["dire bear form"] = &DruidAiObjectContextInternal::dire_bear_form;
         creators["moonkin form"] = &DruidAiObjectContextInternal::moonkin_form;
         creators["cat form"] = &DruidAiObjectContextInternal::cat_form;
+        creators["arena escape"] = &DruidAiObjectContextInternal::ArenaEscape;
+        creators["arena pillar"] = &DruidAiObjectContextInternal::ArenaPillar;
+        creators["arena recover angle"] = &DruidAiObjectContextInternal::RecoverAngle;
         creators["tree form"] = &DruidAiObjectContextInternal::tree_form;
         creators["travel form"] = &DruidAiObjectContextInternal::travel_form;
         creators["aquatic form"] = &DruidAiObjectContextInternal::aquatic_form;
@@ -313,6 +363,9 @@ private:
     static Action* bear_form(PlayerbotAI* botAI) { return new CastBearFormAction(botAI); }
     static Action* dire_bear_form(PlayerbotAI* botAI) { return new CastDireBearFormAction(botAI); }
     static Action* cat_form(PlayerbotAI* botAI) { return new CastCatFormAction(botAI); }
+    static Action* ArenaEscape(PlayerbotAI* ai) { return new ArenaEscapeAction(ai); }
+    static Action* ArenaPillar(PlayerbotAI* ai) { return new ArenaCover::PillarAction(ai); }
+    static Action* RecoverAngle(PlayerbotAI* ai) { return new ArenaCover::RecoverAngleAction(ai); }
     static Action* tree_form(PlayerbotAI* botAI) { return new CastTreeFormAction(botAI); }
     static Action* travel_form(PlayerbotAI* botAI) { return new CastTravelFormAction(botAI); }
     static Action* aquatic_form(PlayerbotAI* botAI) { return new CastAquaticFormAction(botAI); }

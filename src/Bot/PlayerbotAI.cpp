@@ -6,6 +6,7 @@
 
 #include "PlayerbotAI.h"
 #include "AiFactory.h"
+#include "AuraNameIndex.h"
 #include "BudgetValues.h"
 #include "ChannelMgr.h"
 #include "CharacterPackets.h"
@@ -23,7 +24,6 @@
 #include "GroupControl.h"
 #include "GuildMgr.h"
 #include "JsonStrategyLoader.h"
-#include "RaidCoordinator.h"
 #include "LFGMgr.h"
 #include "LastMovementValue.h"
 #include "LastSpellCastValue.h"
@@ -45,6 +45,9 @@
 #include "PositionValue.h"
 #include "RBAC.h"
 #include "RaceMgr.h"
+#include "RaidCoordinator.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 #include "RandomPlayerbotMgr.h"
 #include "ReactionEngine.h"
 #include "SayAction.h"
@@ -67,6 +70,8 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
 namespace
 {
@@ -3339,6 +3344,47 @@ bool PlayerbotAI::TellMaster(std::string const text, PlayerbotSecurityLevel secu
     return true;
 }
 
+AuraNameIndex const& AuraNameIndex::Find(std::wstring const& lowerName)
+{
+    // Only spell metadata is immutable. Always inspect the target's current effects in type order.
+    static auto const byName = []
+    {
+        std::unordered_map<std::wstring, AuraNameIndex> index;
+        for (uint32 id = 1; id < sSpellMgr->GetSpellInfoStoreSize(); ++id)
+        {
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(id);
+            std::wstring key;
+            if (!info || !info->SpellName[0] || !Utf8toWStr(info->SpellName[0], key) || key.empty())
+                continue;
+
+            wstrToLower(key);
+            AuraNameIndex& entry = index[std::move(key)];
+            entry.SpellIds.push_back(id);
+            for (SpellEffectInfo const& effect : info->Effects)
+            {
+                AuraType const type = effect.ApplyAuraName;
+                if (type < SPELL_AURA_BIND_SIGHT || type >= TOTAL_AURAS)
+                    continue;
+
+                auto const pos = std::lower_bound(entry.Types.begin(), entry.Types.end(), type);
+                if (pos == entry.Types.end() || *pos != type)
+                    entry.Types.insert(pos, type);
+            }
+        }
+        return index;
+    }();
+
+    static AuraNameIndex const fallback = []
+    {
+        AuraNameIndex entry;
+        for (uint32 type = SPELL_AURA_BIND_SIGHT; type < TOTAL_AURAS; ++type)
+            entry.Types.push_back(static_cast<AuraType>(type));
+        return entry;
+    }();
+    auto const it = byName.find(lowerName);
+    return it == byName.end() ? fallback : it->second;
+}
+
 bool IsRealAura(Player* bot, AuraEffect const* aurEff, Unit const* unit)
 {
     if (!unit || !unit->IsInWorld() || unit->IsDuringRemoveFromWorld())
@@ -3379,10 +3425,9 @@ bool PlayerbotAI::HasAura(std::string const name, Unit* unit, bool maxStack, boo
 
     int auraAmount = 0;
 
-    // Iterate through all aura types
-    for (uint32 auraType = SPELL_AURA_BIND_SIGHT; auraType < TOTAL_AURAS; auraType++)
+    for (AuraType auraType : AuraNameIndex::Find(wnamepart).Types)
     {
-        Unit::AuraEffectList const& auras = unit->GetAuraEffectsByType((AuraType)auraType);
+        Unit::AuraEffectList const& auras = unit->GetAuraEffectsByType(auraType);
         if (auras.empty())
             continue;
 
@@ -3463,9 +3508,9 @@ Aura* PlayerbotAI::GetAura(std::string const name, Unit* unit, bool checkIsOwner
 
     wstrToLower(wnamepart);
 
-    for (uint32 auraType = SPELL_AURA_BIND_SIGHT; auraType < TOTAL_AURAS; ++auraType)
+    for (AuraType auraType : AuraNameIndex::Find(wnamepart).Types)
     {
-        Unit::AuraEffectList const& auras = unit->GetAuraEffectsByType((AuraType)auraType);
+        Unit::AuraEffectList const& auras = unit->GetAuraEffectsByType(auraType);
         if (auras.empty())
             continue;
 
@@ -3475,7 +3520,7 @@ Aura* PlayerbotAI::GetAura(std::string const name, Unit* unit, bool checkIsOwner
             if (!spellInfo)
                 continue;
 
-            std::string const& auraName = spellInfo->SpellName[0];
+            std::string_view const auraName = spellInfo->SpellName[0];
 
             // Directly skip if name mismatch (both length and content)
             if (auraName.empty() || auraName.length() != wnamepart.length() || !Utf8FitTo(auraName, wnamepart))
@@ -3657,6 +3702,13 @@ bool PlayerbotAI::CanCastSpell(uint32 spellid, Unit* target, bool checkHasSpell,
 
     spell->m_targets.SetItemTarget(itemTarget);
     SpellCastResult result = spell->CheckCast(true);
+    if (RaidTrace::Active())
+    {
+        char const* reason = result == SPELL_CAST_OK ? "ok" : result == SPELL_FAILED_NOT_READY ? "cooldown" :
+                             result == SPELL_FAILED_NO_POWER ? "power" : result == SPELL_FAILED_LINE_OF_SIGHT ? "los" :
+                             result == SPELL_FAILED_OUT_OF_RANGE ? "range" : "other";
+        RaidTrace::Note("check", spellInfo->SpellName[0], reason, target, result, spellid);
+    }
     delete spell;
 
     // if (!sPlayerbotAIConfig.LogInGroupOnly || (bot->GetGroup() && HasGameClientMaster()))
@@ -3826,6 +3878,28 @@ bool PlayerbotAI::CastSpell(uint32 spellId, Unit* target, Item* itemTarget)
     if (!spellInfo || GroupControl::BlocksDirectCast(bot, *spellInfo, target) ||
         GroupControl::BlocksAreaCast(bot, *spellInfo, *target))
         return false;
+
+    if (auto* turn = RaidExecution::Turn::For(bot); turn && turn->Travel)
+    {
+        if (spellInfo->IsChanneled() || spellInfo->IsAutoRepeatRangedSpell() || spellInfo->CalcCastTime(bot) ||
+            bot->IsNonMeleeSpellCast(false) || bot->HasUnitState(UNIT_STATE_LOST_CONTROL) ||
+            ((spellInfo->FacingCasterFlags & SPELL_FACING_FLAG_INFRONT) && !bot->HasInArc(CAST_ANGLE_IN_FRONT, target)))
+            return false;
+
+        for (auto const& effect : spellInfo->Effects)
+            switch (effect.Effect)
+            {
+                case SPELL_EFFECT_CHARGE:
+                case SPELL_EFFECT_CHARGE_DEST:
+                case SPELL_EFFECT_JUMP:
+                case SPELL_EFFECT_JUMP_DEST:
+                case SPELL_EFFECT_LEAP:
+                case SPELL_EFFECT_LEAP_BACK:
+                case SPELL_EFFECT_TELEPORT_UNITS:
+                case SPELL_EFFECT_TELEPORT_UNITS_FACE_CASTER:
+                    return false;
+            }
+    }
 
     Pet* pet = bot->GetPet();
     if (pet && pet->HasSpell(spellId))

@@ -13,6 +13,8 @@
 #include "PlayerbotAI.h"
 #include "PlayerbotTextMgr.h"
 #include "Playerbots.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 #include "PvpValues.h"
 #include "ServerFacade.h"
 #include "Unit.h"
@@ -73,6 +75,13 @@ bool AttackAction::Attack(Unit* target, bool /*with_pet*/ /*true*/)
                 "%target is no longer in the world.",
                 {{"%target", target->GetName()}}));
 
+        return false;
+    }
+
+    if (auto* turn = RaidExecution::Turn::For(bot);
+        turn && turn->LocalTank && !turn->Within(target->GetPositionX(), target->GetPositionY(), 12.0f))
+    {
+        RaidTrace::Note("guard", "tank", "remote", target);
         return false;
     }
 
@@ -165,6 +174,7 @@ bool AttackAction::Attack(Unit* target, bool /*with_pet*/ /*true*/)
 
     if (!bot->IsValidAttackTarget(target))
     {
+        RaidTrace::Note("invalid", "attack", {}, target);
         if (verbose)
             botAI->TellError(PlayerbotTextMgr::instance().GetBotTextOrDefault(
                 "attack_invalid_target_error", "I cannot attack an invalid target.", {}));
@@ -183,6 +193,7 @@ bool AttackAction::Attack(Unit* target, bool /*with_pet*/ /*true*/)
 
     context->GetValue<Unit*>("old target")->Set(oldTarget);
     context->GetValue<Unit*>("current target")->Set(target);
+    RaidTrace::Note("attack_target", {}, {}, target);
     context->GetValue<LootObjectStack*>("available loot")->Get()->Add(guid);
 
     LastMovement& lastMovement = AI_VALUE(LastMovement&, "last movement");

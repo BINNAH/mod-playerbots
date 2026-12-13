@@ -17,6 +17,9 @@ void GenericPriestStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
 {
     CombatStrategy::InitTriggers(triggers);
 
+    triggers.push_back(new TriggerNode("party member burst", {NextAction("power word: shield on party", 33.0f),
+                                                              NextAction("flash heal on party", 32.0f)}));
+
     triggers.push_back(new TriggerNode("medium threat", { NextAction("fade", 55.0f) }));
     triggers.push_back(new TriggerNode("critical health", { NextAction("desperate prayer",
         ACTION_HIGH + 5) }));

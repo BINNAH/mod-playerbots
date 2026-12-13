@@ -8,6 +8,8 @@
 #include "AoeValues.h"
 #include "Event.h"
 #include "Playerbots.h"
+#include "RaidCoordinator.h"
+#include "RaidExecution.h"
 #include "ServerFacade.h"
 #include "TargetValue.h"
 
@@ -211,6 +213,28 @@ bool CastRebirthAction::isUseful()
 {
     return CastSpellAction::isUseful() &&
            AI_VALUE2(float, "distance", GetTargetName()) <= sPlayerbotAIConfig.SpellDistance;
+}
+
+bool CastInnervateOnHealerAction::Execute(Event event)
+{
+    auto* turn = RaidExecution::Turn::For(bot);
+    if (!turn || !turn->AllowHealerRecovery)
+        return CastSpellAction::Execute(event);
+
+    // The feral strategy has its own caster-form prerequisite. Join the same recovery rotation on success.
+    std::string const channel(turn->ChannelName);
+    auto& coord = RaidCoordinatorMgr::instance().GetFor(bot);
+    if (!coord.TryClaimCooldown(channel, bot->GetGUID(), turn->Gap, turn->Gap, bot->GetName(), "innervate", false))
+        return false;
+
+    if (!CastSpellAction::Execute(event))
+    {
+        coord.ReleaseCooldown(channel, bot->GetGUID());
+        return false;
+    }
+
+    coord.RecordCooldownSuccess(channel, bot->GetName(), "innervate");
+    return true;
 }
 
 bool CastInnervateOnHealerAction::isPossible()

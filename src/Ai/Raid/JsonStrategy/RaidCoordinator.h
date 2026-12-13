@@ -24,11 +24,13 @@
 #include "Define.h"
 #include "ObjectGuid.h"
 
+#include <array>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 class Player;
+class PlayerbotAI;
 class Unit;
 
 struct RaidCoordinatorEvent
@@ -43,7 +45,59 @@ struct RaidCoordinatorEvent
 class RaidCoordinator
 {
 public:
+    struct Relay
+    {
+        struct Member
+        {
+            ObjectGuid Guid;
+            int Home = 0;
+            int Post = 0;
+            bool Healer = false;
+            bool Tank = false;
+            bool Reserve = false;
+            int ReturnPost = -1;
+            std::array<unsigned, 4> Exposure{};
+            struct SupportPoint
+            {
+                uint32 Checked = 0;
+                int Post = -1;
+                float X = 0, Y = 0, Z = 0;
+                bool Valid = false;
+            } Support{};
+        };
+
+        struct SharedCast
+        {
+            float X = 0;
+            float Y = 0;
+            float Z = 0;
+            float Radius = 0;
+            uint32 Spell = 0;
+            uint32 Last = 0;
+            uint32 Period = 0;
+            bool Active = false;
+        };
+
+        std::array<SharedCast, 2> Shared{};
+        std::string Key;
+        uint32 Epoch = 0;
+        std::array<ObjectGuid, 4> Targets{};
+        std::array<bool, 4> Dead{};
+        std::array<bool, 2> Crossing{};
+        std::array<uint32, 2> CrossingStart{};
+        std::array<bool, 2> Pending{};
+        std::array<unsigned, 2> Generation{};
+        std::array<std::pair<float, float>, 2> Anchors{};
+        bool Anchored = false;
+        std::vector<Member> Team;
+        uint32 Updated = 0;
+    };
+    Relay& GetRelay() { return _relay; }
+
     void Reset(uint32 pullEpoch);
+    bool SpreadSlot(Player* bot, float spacing, uint32 window, float& x, float& y);
+    void RecordHandoff(ObjectGuid enemy, ObjectGuid holder, ObjectGuid owner, std::string const& aura, uint32 ttl);
+    bool ProtectsVictim(PlayerbotAI* ai, Unit* enemy) const;
 
     // Called lazily whenever a bot evaluates a boss-scoped trigger/action.
     // Keeps encounter clock, boss HP%, and observed casts synchronized across
@@ -131,6 +185,13 @@ private:
     void PushEvent(std::string const& type, std::string const& key,
                    std::string const& botName, std::string const& detail);
 
+    Relay _relay;
+    ObjectGuid _handoffEnemy;
+    ObjectGuid _handoffHolder;
+    ObjectGuid _handoffOwner;
+    std::string _handoffAura;
+    uint32 _handoffStart = 0;
+    uint32 _handoffTtl = 0;
     uint32 _pullEpoch = 0;
     ObjectGuid _bossGuid;
     std::string _bossName;
@@ -144,6 +205,9 @@ private:
     uint32 _activeCastStartMs = 0;
 
     // lowercased spell name / numeric id string -> ms timestamp when last cast started
+    std::unordered_map<ObjectGuid, std::pair<float, float>> _spreadSlots;
+    uint32 _spreadSeen = 0;
+    float _spreadSpacing = 0.0f;
     std::unordered_map<std::string, uint32> _lastCastMs;
     std::unordered_map<std::string, PreCastClock> _preCastClocks;
     std::unordered_map<std::string, CooldownChannel> _cdChannels;

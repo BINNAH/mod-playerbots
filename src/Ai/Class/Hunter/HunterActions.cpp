@@ -9,6 +9,8 @@
 #include "GenericSpellActions.h"
 #include "PlayerbotAI.h"
 #include "Playerbots.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 
 bool CastViperStingAction::isUseful()
 {
@@ -76,6 +78,12 @@ bool CastAutoShotAction::isUseful()
 
 bool CastDisengageAction::Execute(Event event)
 {
+    if (auto* turn = RaidExecution::Turn::For(bot); turn && turn->BlocksSpacing(event.GetSource()))
+    {
+        RaidTrace::Note("guard", event.GetSource(), "station spacing");
+        return false;
+    }
+
     Unit* target = AI_VALUE(Unit*, "current target");
     if (!target)
         return false;

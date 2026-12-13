@@ -64,6 +64,7 @@ public:
 
         creators["party member critical health"] = &TriggerContext::PartyMemberCriticalHealth;
         creators["party member low health"] = &TriggerContext::PartyMemberLowHealth;
+        creators["party member burst"] = &TriggerContext::PartyMemberBurst;
         creators["party member medium health"] = &TriggerContext::PartyMemberMediumHealth;
         creators["party member almost full health"] = &TriggerContext::PartyMemberAlmostFullHealth;
         creators["healer low mana"] = &TriggerContext::HealerLowMana;
@@ -384,6 +385,7 @@ private:
     static Trigger* PartyMemberDead(PlayerbotAI* botAI) { return new PartyMemberDeadTrigger(botAI); }
     static Trigger* CombatPartyMemberDead(PlayerbotAI* botAI) { return new CombatPartyMemberDeadTrigger(botAI); }
     static Trigger* PartyMemberLowHealth(PlayerbotAI* botAI) { return new PartyMemberLowHealthTrigger(botAI); }
+    static Trigger* PartyMemberBurst(PlayerbotAI* botAI) { return new PartyMemberBurstTrigger(botAI); }
     static Trigger* PartyMemberMediumHealth(PlayerbotAI* botAI) { return new PartyMemberMediumHealthTrigger(botAI); }
     static Trigger* PartyMemberAlmostFullHealth(PlayerbotAI* botAI)
     {

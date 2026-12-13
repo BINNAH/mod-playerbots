@@ -5,20 +5,41 @@
  */
 
 #include "NearestNpcsValue.h"
+
 #include "CellImpl.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "Playerbots.h"
 #include "Vehicle.h"
+#include <cstdlib>
+
+void NearestNpcsValue::Qualify(std::string const token)
+{
+    Qualified::Qualify(token);
+    _entry.reset();
+    if (!token.empty() && token.find_first_not_of("0123456789") == std::string::npos)
+        _entry = static_cast<uint32>(std::strtoul(token.c_str(), nullptr, 10));
+}
 
 void NearestNpcsValue::FindUnits(std::list<Unit*>& targets)
 {
-    Acore::AnyUnitInObjectRangeCheck u_check(bot, range);
-    Acore::UnitListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(bot, targets, u_check);
+    // Reject unrelated creatures before allocating list nodes. Keep LOS in the normal second pass.
+    Acore::AnyUnitInObjectRangeCheck inRange(bot, range);
+    auto matches = [&](Creature* creature)
+    {
+        if (_entry)
+            return creature->GetEntry() == *_entry && inRange(creature);
+
+        return (qualifier.empty() || creature->GetName().size() == qualifier.size()) && inRange(creature);
+    };
+    Acore::CreatureListSearcher<decltype(matches)> searcher(bot, targets, matches);
     Cell::VisitObjects(bot, searcher, range);
 }
 
-bool NearestNpcsValue::AcceptUnit(Unit* unit) { return !unit->IsPlayer(); }
+bool NearestNpcsValue::AcceptUnit(Unit* unit)
+{
+    return _entry || qualifier.empty() || botAI->EqualLowercaseName(unit->GetName(), qualifier);
+}
 
 void NearestHostileNpcsValue::FindUnits(std::list<Unit*>& targets)
 {

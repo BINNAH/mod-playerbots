@@ -7,9 +7,13 @@
 #include "Engine.h"
 #include "Action.h"
 #include "Event.h"
+#include "GenericSpellActions.h"
+#include "JsonStrategyActions.h"
 #include "PerfMonitor.h"
 #include "Playerbots.h"
 #include "Queue.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 #include "Strategy.h"
 #include "Timer.h"
 
@@ -144,6 +148,8 @@ void Engine::Init()
 
 bool Engine::DoNextAction(Unit* /*unit*/, uint32 /*depth*/, bool minimal)
 {
+    RaidExecution::Turn duties(botAI->GetBot());
+    RaidTrace::Frame trace(botAI->GetBot());
     LogAction("--- AI Tick ---");
 
     if (sPlayerbotAIConfig.LogValuesPerTick)
@@ -179,9 +185,19 @@ bool Engine::DoNextAction(Unit* /*unit*/, uint32 /*depth*/, bool minimal)
         ActionNode* actionNode = queue.Pop();  // NOTE: Pop() deletes basket
         Action* action = InitializeAction(actionNode);
 
+        if (trace.Callback)
+            RaidTrace::Note("select", actionNode->getName(), event.GetSource(), nullptr, int(relevance * 1000));
+
         if (!action)
         {
+            RaidTrace::Note("unknown");
             LogAction("A:%s - UNKNOWN", actionNode->getName().c_str());
+        }
+        else if (duties.Travel && !dynamic_cast<CastSpellAction*>(action) &&
+                 !dynamic_cast<JsonCastOnUnitAction*>(action))
+        {
+            // Keep the route. Do not run movement, assist or target-changing prerequisites.
+            RaidTrace::Note("guard", actionNode->getName(), "active route");
         }
         else if (action->isUseful())
         {
@@ -202,6 +218,9 @@ bool Engine::DoNextAction(Unit* /*unit*/, uint32 /*depth*/, bool minimal)
                     if (value <= 0)
                         multiplier->NoteBlock();
 
+                    if (trace.Callback)
+                        RaidTrace::Note("blocked", multiplier->getName());
+
                     LogAction("Multiplier %s made action %s useless", multiplier->getName().c_str(), action->getName().c_str());
                     break;
                 }
@@ -215,38 +234,49 @@ bool Engine::DoNextAction(Unit* /*unit*/, uint32 /*depth*/, bool minimal)
 
                     if (MultiplyAndPush(actionNode->getPrerequisites(), relevance + 0.002f, false, event, "prereq"))
                     {
+                        RaidTrace::Note("prerequisite");
                         PushAgain(actionNode, relevance + 0.001f, event);
                         continue;
                     }
                 }
 
                 PerfMonitorOperation* pmo = sPerfMonitor.start(PERF_MON_ACTION, action->getName(), &aiObjectContext->performanceStack);
-                actionExecuted = ListenAndExecute(action, event);
+                bool const travelling = duties.Travel;
+                bool const executed = ListenAndExecute(action, event);
                 if (pmo)
                     pmo->finish();
 
-                if (actionExecuted)
+                if (executed)
                 {
+                    actionExecuted = true;
+                    bool const route = !travelling && duties.Travel;
+                    RaidTrace::Note(route ? "route_kept" : "winner");
                     LogAction("A:%s - OK", action->getName().c_str());
                     MultiplyAndPush(actionNode->getContinuers(), relevance, false, event, "cont");
                     lastRelevance = relevance;
                     delete actionNode;  // Safe memory management
+                    if (route)
+                        continue;
+
                     break;
                 }
                 else
                 {
+                    RaidTrace::Note("fallthrough");
                     LogAction("A:%s - FAILED", action->getName().c_str());
                     MultiplyAndPush(actionNode->getAlternatives(), relevance + 0.003f, false, event, "alt");
                 }
             }
             else
             {
+                RaidTrace::Note(relevance > 0 ? "impossible" : "suppressed");
                 LogAction("A:%s - IMPOSSIBLE", action->getName().c_str());
                 MultiplyAndPush(actionNode->getAlternatives(), relevance + 0.003f, false, event, "alt");
             }
         }
         else
         {
+            RaidTrace::Note("useless");
             LogAction("A:%s - USELESS", action->getName().c_str());
             lastRelevance = relevance;
         }
@@ -263,6 +293,7 @@ bool Engine::DoNextAction(Unit* /*unit*/, uint32 /*depth*/, bool minimal)
         LogAction("no actions executed");
 
     queue.RemoveExpired();
+    RaidTrace::Note(actionExecuted ? "ended" : "idle");
 
     return actionExecuted;
 }
@@ -305,6 +336,15 @@ bool Engine::MultiplyAndPush(
         if (k > 0)
         {
             this->LogAction("PUSH:%s - %f (%s)", action->getName().c_str(), k, pushType);
+            if (RaidTrace::Active())
+            {
+                auto source = RaidTrace::Frame::Current->Source;
+                RaidTrace::Note("offer", action->getName(), source.empty() ? pushType : source, nullptr, int(k * 1000));
+            }
+            if (auto* turn = RaidExecution::Turn::Current;
+                turn && k >= ACTION_RAID && !skipPrerequisites && action->getName().ends_with("|lease=1"))
+                turn->Offer(action->getAction());
+
             queue.Push(new ActionBasket(action, k, skipPrerequisites, event));
             pushed = true;
 
@@ -486,13 +526,18 @@ void Engine::ProcessTriggers(bool minimal)
             if (minimal && node->getFirstRelevance() < 100)
                 continue;
 
-            PerfMonitorOperation* pmo =
-                sPerfMonitor.start(PERF_MON_TRIGGER, trigger->getName(), &aiObjectContext->performanceStack);
+            PerfMonitorOperation* pmo = nullptr;
+            if (PerfMonitor::IsEnabled())
+                pmo = sPerfMonitor.start(PERF_MON_TRIGGER, trigger->getName(), &aiObjectContext->performanceStack);
+
             Event event = trigger->Check();
+            bool const inactive = !event;
+            if (RaidTrace::Active() && node->getFirstRelevance() >= ACTION_RAID)
+                RaidTrace::Note(inactive ? "inactive" : "eligible", node->getName());
             if (pmo)
                 pmo->finish();
 
-            if (!event)
+            if (inactive)
                 continue;
 
             if (trigger->IsBuffTrigger() && !trigger->IsDebuffTrigger())
@@ -513,6 +558,8 @@ void Engine::ProcessTriggers(bool minimal)
             if (!firedEvent)
                 continue;
 
+            auto const name = RaidTrace::Active() ? node->getName() : std::string{};
+            RaidTrace::Source source(name);
             MultiplyAndPush(node->getHandlers(), 0.0f, false, *firedEvent, "trigger");
         }
     }
@@ -530,6 +577,7 @@ void Engine::PushDefaultActions()
     {
         Strategy* strategy = i->second;
         Event emptyEvent;
+        RaidTrace::Source source(i->first);
         MultiplyAndPush(strategy->getDefaultActions(), 0.0f, false, emptyEvent, "default");
     }
 }
@@ -612,8 +660,22 @@ bool Engine::ListenAndExecute(Action* action, Event event)
 
     if (actionExecutionListeners.Before(action, event))
     {
-        actionExecuted = actionExecutionListeners.AllowExecution(action, event) ? action->Execute(event) : true;
+        if (actionExecutionListeners.AllowExecution(action, event))
+        {
+            if (RaidTrace::Active())
+                RaidTrace::Note("dispatch", action->getName());
+
+            actionExecuted = action->Execute(event);
+            RaidTrace::Note(actionExecuted ? "handled" : "returned_false");
+        }
+        else
+        {
+            RaidTrace::Note("listener_skip");
+            actionExecuted = true;
+        }
     }
+    else
+        RaidTrace::Note("listener_veto");
 
     if (botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT))
     {

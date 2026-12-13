@@ -7,12 +7,15 @@
 #ifndef PLAYERBOTS_NEARESTNPCSVALUE_H
 #define PLAYERBOTS_NEARESTNPCSVALUE_H
 
+#include <optional>
+
+#include "NamedObjectContext.h"
 #include "NearestUnitsValue.h"
 #include "PlayerbotAIConfig.h"
 
 class PlayerbotAI;
 
-class NearestNpcsValue : public NearestUnitsValue
+class NearestNpcsValue : public NearestUnitsValue, public Qualified
 {
 public:
     NearestNpcsValue(PlayerbotAI* botAI, float range = sPlayerbotAIConfig.SightDistance)
@@ -20,9 +23,14 @@ public:
     {
     }
 
+    void Qualify(std::string const token) override;
+
 protected:
     void FindUnits(std::list<Unit*>& targets) override;
     bool AcceptUnit(Unit* unit) override;
+
+private:
+    std::optional<uint32> _entry;
 };
 
 class NearestHostileNpcsValue : public NearestUnitsValue

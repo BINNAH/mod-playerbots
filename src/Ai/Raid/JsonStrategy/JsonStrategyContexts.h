@@ -36,6 +36,7 @@ public:
     {
         creators["json orbit"] = &JsonStrategyActionContext::json_orbit;
         creators["json stack"] = &JsonStrategyActionContext::json_stack;
+        creators["json relay"] = &JsonStrategyActionContext::json_relay;
         creators["json spread"] = &JsonStrategyActionContext::json_spread;
         creators["json attackpick"] = &JsonStrategyActionContext::json_attackpick;
         creators["json movetotarget"] = &JsonStrategyActionContext::json_movetotarget;
@@ -58,6 +59,7 @@ public:
 private:
     static Action* json_orbit(PlayerbotAI* ai) { return new JsonOrbitPointAction(ai); }
     static Action* json_stack(PlayerbotAI* ai) { return new JsonStackPointAction(ai); }
+    static Action* json_relay(PlayerbotAI* ai) { return new JsonRelayAction(ai); }
     static Action* json_spread(PlayerbotAI* ai) { return new JsonSpreadAction(ai); }
     static Action* json_attackpick(PlayerbotAI* ai) { return new JsonAttackAction(ai); }
     static Action* json_movetotarget(PlayerbotAI* ai) { return new JsonMoveToTargetAction(ai); }

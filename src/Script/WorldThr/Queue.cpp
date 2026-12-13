@@ -7,6 +7,7 @@
 #include "Queue.h"
 #include "Log.h"
 #include "PlayerbotAIConfig.h"
+#include "RaidDecisionTrace.h"
 
 void Queue::Push(ActionBasket* action)
 {
@@ -19,6 +20,7 @@ void Queue::Push(ActionBasket* action)
     {
         if (action->getAction()->getName() == basket->getAction()->getName())
         {
+            RaidTrace::Note("merged");
             updateExistingBasket(basket, action);
             return;
         }
@@ -127,6 +129,9 @@ void Queue::removeAndDeleteBaskets(std::list<ActionBasket*>& basketsToRemove)
 {
     for (ActionBasket* basket : basketsToRemove)
     {
+        if (RaidTrace::Active())
+            RaidTrace::Note("expired", basket->getAction()->getName());
+
         actions.remove(basket);
 
         if (ActionNode* action = basket->getAction())

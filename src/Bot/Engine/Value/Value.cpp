@@ -121,27 +121,26 @@ std::string const ObjectGuidListCalculatedValue::Format()
 
 Unit* UnitCalculatedValue::Get()
 {
-    if (checkInterval < 2)
+    bool refresh = checkInterval < 2;
+    if (!refresh)
     {
-        PerfMonitorOperation* pmo = sPerfMonitor.start(
-            PERF_MON_VALUE, this->getName(), this->context ? &this->context->performanceStack : nullptr);
+        time_t const now = getMSTime();
+        refresh = !lastCheckTime || now - lastCheckTime >= checkInterval;
+        if (refresh)
+            lastCheckTime = now;
+    }
+
+    if (refresh)
+    {
+        PerfMonitorOperation* pmo = nullptr;
+        if (PerfMonitor::IsEnabled())
+            pmo = sPerfMonitor.start(PERF_MON_VALUE, getName(), context ? &context->performanceStack : nullptr);
+
         value = Calculate();
         if (pmo)
             pmo->finish();
     }
-    else
-    {
-        time_t now = getMSTime();
-        if (!lastCheckTime || now - lastCheckTime >= checkInterval)
-        {
-            lastCheckTime = now;
-            PerfMonitorOperation* pmo = sPerfMonitor.start(
-                PERF_MON_VALUE, this->getName(), this->context ? &this->context->performanceStack : nullptr);
-            value = Calculate();
-            if (pmo)
-                pmo->finish();
-        }
-    }
+
     // Prevent crashing by InWorld check
     if (value && value->IsInWorld())
         return value;

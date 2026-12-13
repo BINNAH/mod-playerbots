@@ -15,12 +15,15 @@
 #include "MotionMaster.h"
 #include "MoveSplineInitArgs.h"
 #include "MovementGenerator.h"
+#include "MovementObservation.h"
 #include "ObjectDefines.h"
 #include "ObjectGuid.h"
 #include "PathGenerator.h"
 #include "PlayerbotAI.h"
 #include "PlayerbotAIConfig.h"
 #include "Playerbots.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 #include "Position.h"
 #include "PositionValue.h"
 #include "Random.h"
@@ -170,11 +173,30 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
                             bool exact_waypoint, MovementPriority priority, bool lessDelay, bool backwards,
                             bool noBackpedal)
 {
+    if (RaidTrace::Active())
+        RaidTrace::Note("request", exact_waypoint ? "exact" : "normal", {}, nullptr, int(x * 100), int(y * 100),
+                        int(z * 100));
+
+    auto finish = [&](bool moved, char const* reason, float destZ)
+    {
+        if (RaidTrace::Active())
+            RaidTrace::Note("move", reason, {}, nullptr, int(x * 10), int(y * 10), int(destZ * 10));
+
+        MovementObservation::Record(this, reason, x, y, destZ);
+        return moved;
+    };
+    if (auto* turn = RaidExecution::Turn::For(bot);
+        turn && turn->Defending && priority != MovementPriority::MOVEMENT_FORCED && !turn->Within(x, y))
+    {
+        auto const action = getName();
+        if (action.starts_with("reach ") || action == "set behind" || dynamic_cast<CombatFormationMoveAction*>(this) ||
+            action == "follow" || action == "move out of collision" || action == "move to loot")
+            return finish(false, "defended_boundary", z);
+    }
+
     UpdateMovementState();
     if (!IsMovingAllowed())
-    {
-        return false;
-    }
+        return finish(false, "movement_disallowed", z);
     // Tank facing: pick forward vs. backpedal from the LIVE position so the tank
     // keeps its target in the front arc for the whole path -- running in facing
     // the boss, then spinning to backpedal the instant he would fall behind
@@ -191,13 +213,9 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
     bool facingFlip = ShouldReissueForFacing(backwards);
 
     if (!facingFlip && IsDuplicateMove(x, y, z))
-    {
-        return false;
-    }
+        return finish(false, "duplicate", z);
     if (!facingFlip && IsWaitingForLastMove(priority))
-    {
-        return false;
-    }
+        return finish(false, "waiting_for_move", z);
 
     bool generatePath = !bot->IsFlying() && !bot->isSwimming();
     bool disableMoveSplinePath =
@@ -209,7 +227,7 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
         Unit* vehicleBase = vehicle->GetBase();
         generatePath = !vehicleBase || !vehicleBase->CanFly();
         if (!vehicleBase || !seat || !seat->CanControl())  // is passenger and cant move anyway
-            return false;
+            return finish(false, "no_vehicle_control", z);
 
         float distance = vehicleBase->GetExactDist(x, y, z);  // use vehicle distance, not bot
         if (distance > 0.01f)
@@ -224,7 +242,7 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
             delay = std::max(.0f, delay);
             delay = std::min((float)sPlayerbotAIConfig.MaxWaitForMove, delay);
             AI_VALUE(LastMovement&, "last movement").Set(mapId, x, y, z, bot->GetOrientation(), delay, priority);
-            return true;
+            return finish(true, "issued", z);
         }
     }
     else if (exact_waypoint || disableMoveSplinePath || !generatePath)
@@ -246,7 +264,7 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
             delay = std::max(.0f, delay);
             delay = std::min((float)sPlayerbotAIConfig.MaxWaitForMove, delay);
             AI_VALUE(LastMovement&, "last movement").Set(mapId, x, y, z, bot->GetOrientation(), delay, priority);
-            return true;
+            return finish(true, "issued", z);
         }
     }
     else
@@ -255,7 +273,7 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
         Movement::PointsArray path =
             SearchForBestPath(x, y, z, modifiedZ, sPlayerbotAIConfig.MaxMovementSearchTime, normal_only);
         if (modifiedZ == INVALID_HEIGHT)
-            return false;
+            return finish(false, "invalid_height", z);
         float distance = bot->GetExactDist(x, y, modifiedZ);
         if (distance > 0.01f)
         {
@@ -274,11 +292,11 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool /*idle
             delay = std::min((float)sPlayerbotAIConfig.MaxWaitForMove, delay);
             AI_VALUE(LastMovement&, "last movement")
                 .Set(mapId, x, y, modifiedZ, bot->GetOrientation(), delay, priority);
-            return true;
+            return finish(true, "issued", modifiedZ);
         }
     }
 
-    return false;
+    return finish(false, "at_destination", z);
     //
     // // LOG_DEBUG("playerbots", "IsMovingAllowed {}", IsMovingAllowed());
     // bot->AddUnitMovementFlag()
@@ -1273,6 +1291,13 @@ bool MovementAction::Follow(Unit* target, float distance, float angle)
 
 bool MovementAction::ChaseTo(WorldObject* obj, float distance)
 {
+    if (auto* turn = RaidExecution::Turn::For(bot);
+        turn && obj && !turn->Within(obj->GetPositionX(), obj->GetPositionY(), distance))
+    {
+        RaidTrace::Note("guard", "chase", "boundary");
+        return false;
+    }
+
     if (!IsMovingAllowed())
     {
         return false;
@@ -1945,8 +1970,14 @@ bool MovementAction::ShouldReissueForFacing(bool wantBackwards)
     return wantBackwards != bot->HasUnitMovementFlag(MOVEMENTFLAG_BACKWARD);
 }
 
-bool FleeAction::Execute(Event /*event*/)
+bool FleeAction::Execute(Event event)
 {
+    if (auto* turn = RaidExecution::Turn::For(bot); turn && turn->BlocksSpacing(event.GetSource()))
+    {
+        RaidTrace::Note("guard", event.GetSource(), "station spacing");
+        return false;
+    }
+
     return MoveAway(AI_VALUE(Unit*, "current target"), sPlayerbotAIConfig.FleeDistance, true);
 }
 

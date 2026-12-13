@@ -97,6 +97,14 @@ public:
     std::string const GetTargetName() override { return "party member to heal"; }
 };
 
+class PartyMemberBurstTrigger : public PartyMemberLowHealthTrigger
+{
+public:
+    explicit PartyMemberBurstTrigger(PlayerbotAI* botAI) : PartyMemberLowHealthTrigger(botAI, "party member burst") {}
+
+    bool IsActive() override;
+};
+
 class PartyMemberCriticalHealthTrigger : public PartyMemberLowHealthTrigger
 {
 public:

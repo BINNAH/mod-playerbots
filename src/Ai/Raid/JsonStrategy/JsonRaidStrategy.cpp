@@ -7,6 +7,8 @@
 #include "JsonStrategyLoader.h"
 #include "Player.h"
 #include "PlayerbotAI.h"
+#include "RaidDecisionTrace.h"
+#include "RaidExecution.h"
 #include "Timer.h"                // getMSTime (grace-window timer for suppress)
 #include "Trigger.h"
 
@@ -30,11 +32,66 @@ void JsonRaidStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
     }
 }
 
+namespace
+{
+class AssignmentMultiplier final : public Multiplier
+{
+public:
+    explicit AssignmentMultiplier(PlayerbotAI* ai) : Multiplier(ai, "raid assignment") {}
+
+    float GetValue(Action* action) override
+    {
+        auto* turn = RaidExecution::Turn::For(bot);
+        if (!turn || !action)
+            return 1.0f;
+
+        turn->Coordinating = true;
+        auto const name = action->getName();
+        auto deny = [&name](char const* reason)
+        {
+            RaidTrace::Note("guard", name, reason);
+            return 0.0f;
+        };
+
+        if (name.ends_with("|lease=1") && !turn->Offered(action))
+            return deny("expired");
+
+        if (turn->Channel && !dynamic_cast<JsonCharmAndCastAction*>(action))
+            return deny("channel");
+
+        if (turn->Focus && (name == "dps assist" || name == "tank assist" || name == "attack least hp target" ||
+                            dynamic_cast<JsonAttackAction*>(action)))
+            return deny("focus");
+
+        if (turn->Recovery && (name == "innervate" || name == "innervate on healer" || name == "mana tide totem" ||
+                               name == "hymn of hope"))
+        {
+            if (!turn->AllowHealerRecovery || action->GetTargetName() != "healer low mana")
+                return deny("coordinated recovery");
+        }
+
+        if (turn->LocalTank &&
+            (name == "righteous defense" || name == "tank assist" || dynamic_cast<JsonTankAddsAction*>(action)))
+            return deny("local tank");
+
+        return 1.0f;
+    }
+};
+}
+
 void JsonRaidStrategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
 {
     RaidJsonRuleSet& ruleSet = RaidJsonRuleSet::ForBot(botAI->GetBot()->GetGUID());
     if (!ruleSet.Loaded())
         ruleSet.Load();
+
+    bool assigned = false;
+    for (auto const& rule : ruleSet.Rules())
+        for (auto const& action : rule.actions)
+            assigned |= action.name.ends_with("|lease=1");
+
+    if (assigned)
+        multipliers.push_back(new AssignmentMultiplier(botAI));
 
     for (JsonResolvedSuppress const& s : ruleSet.SuppressRules())
         multipliers.push_back(new JsonSuppressMultiplier(botAI, s.trigger, s.names, s.minAgeMs));

@@ -5,6 +5,8 @@
  */
 
 #include "EnemyPlayerValue.h"
+
+#include "ArenaFocus.h"
 #include "CombatManager.h"
 #include "Playerbots.h"
 #include "PvpValues.h"
@@ -23,7 +25,8 @@ bool NearestEnemyPlayersValue::AcceptUnit(Unit* unit)
         !sPlayerbotAIConfig.IsPvpProhibited(enemy->GetZoneId(), enemy->GetAreaId()) &&
         !enemy->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NON_ATTACKABLE_2) &&
         ((inCannon || !enemy->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE))) &&
-        /*!enemy->HasStealthAura() && !enemy->HasInvisibilityAura()*/ (bot->InBattleground() ? bot->CanSeeOrDetect(enemy) : enemy->CanSeeOrDetect(bot)) &&
+        /*!enemy->HasStealthAura() && !enemy->HasInvisibilityAura()*/
+        (bot->InBattleground() ? bot->CanSeeOrDetect(enemy) : enemy->CanSeeOrDetect(bot)) &&
         !(enemy->HasSpiritOfRedemptionAura()))
     {
         // If with master, only attack if master is PvP flagged
@@ -39,6 +42,10 @@ bool NearestEnemyPlayersValue::AcceptUnit(Unit* unit)
 
 Unit* EnemyPlayerValue::Calculate()
 {
+    if (bot->InArena())
+        if (auto const focus = ArenaFocus::Select(bot))
+            return *focus;
+
     bool controllingCannon = false;
     bool controllingVehicle = false;
     bool passenger = false;

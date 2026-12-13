@@ -6,6 +6,7 @@
 
 #include "CurrentTargetValue.h"
 #include "Playerbots.h"
+#include "RaidDecisionTrace.h"
 
 Unit* CurrentTargetValue::Get()
 {
@@ -19,4 +20,11 @@ Unit* CurrentTargetValue::Get()
     return unit;
 }
 
-void CurrentTargetValue::Set(Unit* target) { selection = target ? target->GetGUID() : ObjectGuid::Empty; }
+void CurrentTargetValue::Set(Unit* target)
+{
+    ObjectGuid const next = target ? target->GetGUID() : ObjectGuid::Empty;
+    if (selection != next && RaidTrace::Active())
+        RaidTrace::Note("target_write", {}, {}, target);
+
+    selection = next;
+}

@@ -6,6 +6,8 @@
 #include "ObjectAccessor.h"
 #include "Player.h"
 #include "Playerbots.h"
+#include "RaidDecisionTrace.h"
+#include "RaidRoute.h"
 #include "Spell.h"
 #include "SpellInfo.h"
 #include "Timer.h"
@@ -40,6 +42,7 @@ namespace
 
 void RaidCoordinator::Reset(uint32 pullEpoch)
 {
+    _handoffTtl = 0;
     _pullEpoch = pullEpoch;
     _bossGuid.Clear();
     _bossName.clear();
@@ -50,6 +53,7 @@ void RaidCoordinator::Reset(uint32 pullEpoch)
     _activeCastSpellId = 0;
     _activeCastStartMs = 0;
     _lastCastMs.clear();
+    _spreadSlots.clear();
     _preCastClocks.clear();
     _cdChannels.clear();
     _slots.clear();
@@ -58,10 +62,33 @@ void RaidCoordinator::Reset(uint32 pullEpoch)
     _actionOutcomes.clear();
 }
 
+void RaidCoordinator::RecordHandoff(ObjectGuid enemy, ObjectGuid holder, ObjectGuid owner, std::string const& aura,
+                                    uint32 ttl)
+{
+    _handoffEnemy = enemy;
+    _handoffHolder = holder;
+    _handoffOwner = owner;
+    _handoffAura = aura;
+    _handoffStart = getMSTime();
+    _handoffTtl = std::min(ttl, 30000u);
+}
+
+bool RaidCoordinator::ProtectsVictim(PlayerbotAI* ai, Unit* enemy) const
+{
+    if (!_handoffTtl || !enemy || enemy->GetGUID() != _handoffEnemy || getMSTime() - _handoffStart >= _handoffTtl ||
+        _pullEpoch != RaidJsonMode::instance().PullEpoch())
+        return false;
+
+    Unit* holder = enemy->GetVictim();
+    return holder && holder->IsAlive() && holder->GetGUID() == _handoffHolder &&
+           holder->GetCharmerGUID() == _handoffOwner && ai->HasAura(_handoffAura, holder);
+}
+
 void RaidCoordinator::RecordActionOutcome(std::string const& actionKey, std::string const& outcome)
 {
     if (!RaidJsonMode::instance().IsTelemetryEnabled())
         return;
+    RaidTrace::Note("outcome", actionKey, outcome);
     ++_actionOutcomes[actionKey][outcome];
 }
 
@@ -78,6 +105,9 @@ void RaidCoordinator::PushEvent(std::string const& type, std::string const& key,
 {
     if (!RaidJsonMode::instance().IsTelemetryEnabled())
         return;
+    if (RaidTrace::Active())
+        RaidTrace::Note(type, key, detail, nullptr, ElapsedMs(), _pullEpoch, _encounterStartMs != 0);
+
     if (_events.size() >= 256)
         return;
 
@@ -102,7 +132,14 @@ void RaidCoordinator::ObserveBoss(Unit* boss, std::string const& bossNameLower, 
     bool bossChanged = (_bossGuid && _bossGuid != boss->GetGUID());
     bool staleGap = (_lastBossSeenMs != 0 && now > _lastBossSeenMs && (now - _lastBossSeenMs) > 10000);
     if (epochChanged || bossChanged || staleGap)
+    {
+        RaidTrace::Note("reset", bossNameLower,
+                        epochChanged  ? "epoch"
+                        : bossChanged ? "boss"
+                                      : "gap",
+                        boss, ElapsedMs(), pullEpoch, _pullEpoch);
         Reset(pullEpoch);
+    }
 
     _pullEpoch = pullEpoch;
     _bossGuid = boss->GetGUID();
@@ -112,7 +149,10 @@ void RaidCoordinator::ObserveBoss(Unit* boss, std::string const& bossNameLower, 
     _lastBossSeenMs = now;
 
     if (_encounterStartMs == 0 && boss->IsInCombat())
+    {
         _encounterStartMs = now;
+        RaidTrace::Note("clock", bossNameLower, {}, boss, 0, pullEpoch);
+    }
 
     // Throttle spell-cast scan across all 25 bots to once per 100ms
     if (_lastCastScanMs != 0 && now >= _lastCastScanMs && (now - _lastCastScanMs) < 100)
@@ -199,6 +239,43 @@ bool RaidCoordinator::IsInPreCastWindow(std::string const& clockKey,
     return (now + leadMs >= clk.nextCastMs) && (now <= clk.nextCastMs + tailMs);
 }
 
+bool RaidCoordinator::SpreadSlot(Player* bot, float spacing, uint32 window, float& x, float& y)
+{
+    Group* group = bot->GetGroup();
+    if (!group)
+        return false;
+
+    uint32 const now = getMSTime();
+    if (_spreadSlots.empty() || spacing != _spreadSpacing || now - _spreadSeen > window)
+    {
+        _spreadSlots.clear();
+        _spreadSpacing = spacing;
+        std::vector<RaidRoute::Slot> slots;
+        std::vector<ObjectGuid> members;
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+        {
+            Player* member = ref->GetSource();
+            if (!member || !member->IsAlive() || !bot->IsInMap(member) || !bot->IsWithinDistInMap(member, 100.0f))
+                continue;
+
+            slots.push_back({members.size(), member->GetPositionX(), member->GetPositionY()});
+            members.push_back(member->GetGUID());
+        }
+        RaidRoute::Spread(slots, spacing);
+        for (auto const& slot : slots)
+            _spreadSlots.emplace(members[slot.Index], std::make_pair(slot.X, slot.Y));
+    }
+
+    _spreadSeen = now;
+    auto const it = _spreadSlots.find(bot->GetGUID());
+    if (it == _spreadSlots.end())
+        return false;
+
+    x = it->second.first;
+    y = it->second.second;
+    return true;
+}
+
 bool RaidCoordinator::WasSpellCastRecently(std::string const& spellKeyLower, uint32 windowMs) const
 {
     auto it = _lastCastMs.find(spellKeyLower);
@@ -239,7 +316,12 @@ bool RaidCoordinator::TryClaimCooldown(std::string const& channel, ObjectGuid bo
                                        bool recordEvent)
 {
     if (!IsCooldownChannelAvailable(channel, botGuid, minGapMs))
+    {
+        RaidTrace::Note("busy", channel, spellName);
         return false;
+    }
+
+    RaidTrace::Note("grant", channel, spellName, nullptr, durationMs, minGapMs);
 
     uint32 now = getMSTime();
     CooldownChannel& ch = _cdChannels[channel];
@@ -268,6 +350,7 @@ void RaidCoordinator::ReleaseCooldown(std::string const& channel, ObjectGuid bot
     CooldownChannel& ch = it->second;
     if (ch.activeHolder == botGuid)
     {
+        RaidTrace::Note("release", channel);
         ch.activeHolder.Clear();
         ch.activeUntilMs = 0;
         ch.lastGrantedMs = 0;
@@ -304,14 +387,19 @@ bool RaidCoordinator::TryClaimSlot(std::string const& slotKey, ObjectGuid botGui
         if (c.holder == botGuid)
         {
             c.expiresAtMs = now + ttlMs;
+            RaidTrace::Note("lease", slotKey, "refresh", nullptr, int(ttlMs));
             return true;
         }
     }
 
     if (claims.size() >= maxHolders)
+    {
+        RaidTrace::Note("busy", slotKey);
         return false;
+    }
 
     claims.push_back(SlotClaim{ botGuid, now + ttlMs });
+    RaidTrace::Note("lease", slotKey, "grant", nullptr, int(ttlMs));
     PushEvent("slot", slotKey, botName, detail);
     return true;
 }
@@ -354,14 +442,18 @@ bool RaidCoordinator::IsSlotHeldBy(std::string const& slotKey, ObjectGuid botGui
 
 void RaidCoordinator::ReleaseSlot(std::string const& slotKey, ObjectGuid botGuid)
 {
+    RaidTrace::Note("release_request", slotKey);
     auto it = _slots.find(slotKey);
     if (it == _slots.end())
         return;
     auto& claims = it->second;
+    auto const count = claims.size();
     claims.erase(
         std::remove_if(claims.begin(), claims.end(),
                        [botGuid](SlotClaim const& c) { return c.holder == botGuid; }),
         claims.end());
+    if (claims.size() < count)
+        RaidTrace::Note("lease", slotKey, "release");
 }
 
 void RaidCoordinator::AnnounceCallout(Player* speaker, std::string const& calloutKey,

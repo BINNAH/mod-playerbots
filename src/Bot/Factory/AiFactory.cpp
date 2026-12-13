@@ -5,6 +5,8 @@
  */
 
 #include "AiFactory.h"
+
+#include "ArenaFocus.h"
 #include "BattlegroundMgr.h"
 #include "DKAiObjectContext.h"
 #include "DruidAiObjectContext.h"
@@ -486,6 +488,9 @@ void AiFactory::AddDefaultCombatStrategies(Player* player, PlayerbotAI* const fa
         if (player->InArena())
         {
             engine->addStrategy("arena", false);
+            if (player->getClass() == CLASS_DRUID && tab == DRUID_TAB_RESTORATION &&
+                ArenaFocus::SettingsFor(player).Enabled)
+                engine->addStrategy("arena druid", false);
             engine->addStrategiesNoInit("boost", "racials", "chat", "default", "aoe", "cast time", "dps assist", nullptr);
         }
         else
@@ -703,6 +708,9 @@ void AiFactory::AddDefaultNonCombatStrategies(Player* player, PlayerbotAI* const
         if (player->InArena())
         {
             nonCombatEngine->addStrategy("arena", false);
+            if (player->getClass() == CLASS_DRUID && tab == DRUID_TAB_RESTORATION &&
+                ArenaFocus::SettingsFor(player).Enabled)
+                nonCombatEngine->addStrategy("arena druid", false);
             nonCombatEngine->removeStrategy("mount", false);
         }
     }

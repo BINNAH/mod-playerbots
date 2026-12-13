@@ -22,6 +22,15 @@ public:
     uint32 GetType() const override { return STRATEGY_TYPE_RANGED | STRATEGY_TYPE_HEAL; }
 };
 
+class ArenaDruidStrategy : public Strategy
+{
+public:
+    explicit ArenaDruidStrategy(PlayerbotAI* ai) : Strategy(ai) {}
+    void InitMultipliers(std::vector<Multiplier*>& multipliers) override;
+    void InitTriggers(std::vector<TriggerNode*>& triggers) override;
+    std::string const getName() override { return "arena druid"; }
+};
+
 class DruidBlanketStrategy : public Strategy
 {
 public:

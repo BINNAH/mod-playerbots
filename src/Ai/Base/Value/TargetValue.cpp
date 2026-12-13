@@ -13,6 +13,8 @@
 #include "ScriptedCreature.h"
 #include "Strategy.h"
 #include "ThreatManager.h"
+#include "Util.h"
+#include <algorithm>
 
 GuidSet GatherStrategyTargetExclusions(PlayerbotAI* botAI, TargetValueExclusionType type)
 {
@@ -196,8 +198,25 @@ Unit* FindTargetValue::Calculate()
         if (!unit)
             continue;
 
+        // A UTF-8 name cannot decode to more wide characters than it has bytes.
+        std::string const& name = unit->GetName();
+        if (name.size() < qualifier.size())
+            continue;
+
+        if (std::ranges::all_of(name, [](unsigned char c) { return c < 128; }))
+        {
+            if (name.size() == qualifier.size() &&
+                std::ranges::equal(name, qualifier, [](unsigned char a, unsigned char b)
+                {
+                    return b < 128 && wcharToLower(a) == wcharToLower(b);
+                }))
+                return unit;
+
+            continue;
+        }
+
         std::wstring wnamepart;
-        Utf8toWStr(unit->GetName(), wnamepart);
+        Utf8toWStr(name, wnamepart);
         wstrToLower(wnamepart);
         if (!qualifier.empty() && qualifier.length() == wnamepart.length() && Utf8FitTo(qualifier, wnamepart))
             return unit;

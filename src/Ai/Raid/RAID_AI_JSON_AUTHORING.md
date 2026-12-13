@@ -106,6 +106,71 @@ pickup / spread mid (`+2`), plain attack low (`+1`).
 
 ---
 
+## Level 3 — reusable tactics
+
+In a `rules` array, use a tactic **in place of** a trigger/actions pair. Mix the two
+forms in the same file. The loader expands each tactic at load time, before boss
+scoping and action resolution. The generated rules occupy its position and any
+generated suppressions follow the explicit suppressions. Unknown tactic fields
+or invalid geometry reject the file. Never leave the equivalent legacy rules
+in place. Older binaries cannot load these entries.
+
+```json
+{
+  "boss": "example",
+  "rules": [
+    {"tactic": "synchronize", "targets": ["left", "right"], "range": 35, "below": 30, "margin": 4},
+    {"tactic": "isolate", "aura": "mark", "priority": 8,
+     "groups": [{"role": "melee,!tank", "distance": 20, "angle": 0.3, "guard_melee": true}]}
+  ]
+}
+```
+
+Supply local observations, geometry and thresholds. Times are milliseconds,
+points are `[x, y]`, names are strings, target lists are arrays of unique names,
+and group filters follow the usual roles and classes. All tactics except
+`synchronize` and `kite_pack` accept a required `priority` on the tactic or, for
+`hazard_route`, on each phase.
+
+| Tactic | Inputs and behavior |
+|---|---|
+| `synchronize` | Give at least two `targets`, `range`, `below` and `margin` in health percentage points. Non-healers pick the nearest linked target without boss fallback. Suppresses assists and throttles damage casts on a lower-health **member of this set** while another is ahead. Existing damage, auto-attacks and pets can continue. Optional `pull_range` adds tank pickup on fresh targets. `separate: true` also suppresses cross-group healing and resurrection approaches. |
+| `kite_pack` | Give `add`, `center`, `radius`, `clearance`, `max_deviation` smaller than the radius, activation `range`, rescue `min_hp_pct` and `posts` with `class` and `at`. Paladin and druid off-tanks use class-specific rescue, pickup and parking actions with a shared moving orbit. One post per class. Optional `clockwise` defaults to true. |
+| `intercept` | Give `add`, `min_hp_pct`, `radius`, `post_priority` and DPS `posts` with `class`, `at` and optional `split`. Each post attempts an incoming tag, then returns to station. Hunters and mages have default `spells` and `range`. Supply both for other classes. |
+| `isolate` | Give `aura` and `groups` with `role` and optional `class`. Use `at` and `radius` for a held drop point, or `distance` and `angle` in radians behind the boss. `guard_melee: true` suppresses pursuit and assists while marked. The leader supplies the safe region. The action does not test surrounding hazards. |
+| `rotate` | Give `stations`, `z`, `tolerance`, `first_at`, `interval` and `groups`. Each group has `role`, optional `delay` added to the first transition, optional one-time `intro` indices and either repeated `loop` indices or a zero-based `start` in the station cycle. Manual engagement supports `split`. Optional `after` changes the gate to the absence of named targets and supports `class` instead of split. Optional `targets` with `range` enables nearest-target attack between moves. These are fixed duties without automatic relief. |
+| `hazard_route` | Give ordered `stations`, `z`, `tolerance`, `signal` and `phases`. Each phase specifies `present`, `role`, `first_at`, `interval`, `hold` and `priority`. Walk the lane back and forth without repeating endpoints. Set `reverse: true` to start at the far end. Detect the aura or cast. Generate movement conflict suppressions from the hold policy, including generic AoE avoidance, only for that phase. |
+| `take_cover` | Automatic form uses cast `signal`, `window_ms`, `cover_aura`, `offset`, `spread`, `count` and `priority`. The alternative explicit form takes `signal`, `window_ms`, `move_at`, `fallback`, `z`, `tolerance`, `priority` and `groups` with `role`, optional `class`, `stage` and optional `allow_casts`. Add `cover_aura` and `offset` together to seek summoned cover after staging. |
+| `focus_adds` | Give `after_aura`, `role`, `targets` and `range`. Prefer the closest eligible attacker while the named boss aura and cast are absent, including before the first application. Existing attack fallback applies. Optional `replace` names the selectors to suppress instead of standard assists. `single_target: true` additionally blocks six common area casts. It is a soft restriction. |
+| `raid_triage` | Give `hp_pct` and `count`. Healers use a shared fast group-heal spell list on the lowest raid member with a 1.2s claim. |
+
+### Temporary cover
+
+Use the automatic form for a volley that creates visible, solid objects owned by the caster.
+One entry expands to one cast trigger and one action for the whole raid. Set `spread` to
+1–20 yards between slots and `count` to the number of simultaneous blockers expected (1–40).
+The first execution snapshots the local raid formation. Each eligible member gets its own slot.
+Each observed cast refreshes the trigger window. Allow time through the impact. A short
+window or overestimated count can leave the raid exposed.
+
+Once enough blockers appear, the bot tests ground height and line of sight along the ray
+from a point `offset` yards beyond each blocker (0.5–15 yards) to the caster. This assumes
+the effect originates at the observed caster. The bot picks the nearest verified point,
+pauses melee and defends the route. A player with `cover_aura` yields while immobilized.
+Healers can cast from the protected position. After seeing cover, loss of viable blockers
+releases the assignment. A verified endpoint cannot guarantee an unobstructed route.
+Use only one simultaneous automatic formation per raid. It assumes roughly level ground.
+
+The explicit form moves to its authored fallback when cover has yet to appear.
+It retains its per-group timing and casting semantics. Fixed routes without a marker use
+their authored points throughout.
+
+The underlying `timed_safe_zone` supports a zero-based `repeat_from` pattern
+index. Earlier elements execute once. Its clock starts at first execution per
+bot, resets on a new pull epoch or a 30s idle gap and is not a shared phase
+clock. The optional `members_only` gate on `target_hp_ahead` requires the
+current target to match a token in `others`. Omit both for legacy behavior.
+
 ## Level 2 — generic shapes (the callable surface)
 
 ### Trigger shape `encounter_active` (→ `JsonEncounterActiveTrigger`)
@@ -714,12 +779,60 @@ and reference them by name (Level 1):
   Thaddius's adds-platform → low-platform transition). No movement shape paths over
   a navmesh gap. Detection compounds it: a non-attackable boss with the adds dead
   has no threatener, so no `encounter_active` rule fires during the transition.
-- Multi-actor relays / assignments (Four Horsemen corner rotation, Vashj/Kael,
-  Yogg, Lich King, Mimiron, Razuvious mind-control).
+- General multi-actor assignments beyond the paired `relay` tactic below.
 - Anything reading boss script internals (channel state, `_currentSection`).
 - **Cross-target / coordinated-kill HP comparisons** are *no longer* a hard limit:
   `target_hp_ahead` + the `@damage` suppress token express twin-add death-sync
   (Thaddius) as data.
+
+### Paired relay (experimental)
+
+Use at most one relay in `rules`. This example uses placeholder names and coordinates.
+
+```json
+{"tactic":"relay","targets":["left","right"],"watch":["west","east"],
+ "stations":[[10,20],[80,20]],"z":3,"stacks":3,"priority":9}
+```
+
+The relay expects two mobile, tauntable primaries. Give the optional pair of
+stationary enemies and measured positions together on a common floor.
+Omit `watch`, `stations` and `z` together for just two targets.
+Each watch gets a ranged guard and a healer. Extra ranged players alternate
+on incoming casts. Surplus tanks can absorb casts and a fifth healer can
+cover both watches. All assignments are bot-only.
+
+The threshold applies to a fresh increase reaching `stacks` from the assigned
+enemy. Each bot remembers each source through swaps. Crossing a threshold
+in transit consumes it. A fade below the threshold rearms that source.
+The maximum hostile stack from each caster counts, so unrelated auras
+from the same enemy can still matter.
+
+Primary groups stay on their anchors. Tanks close to taunt range, acquire
+the opposite target and bring it home. Completion requires both actual
+victims back in position. A destination cast flagged for shared damage
+holds nearby players at the observed point. Two casts supply a period for
+deferring an exchange.
+On the watches, reserves cross first. A dead reserve can leave a post
+uncovered at release. Watch healers periodically check the floor, exposure,
+range and sight of the actual guards. Healers with hostile-target mana
+recovery prefer close assignments. A quicker heal can be selected when a
+long heal would miss an observed hostile cast or melee swing.
+
+Low-mana relief from a primary requires another stationary healer with
+mana and sight of the sending victim. A reserve can take over a rear duty
+during a local heal if the guard is healthy and both occupied primaries
+have cover. The cast can still be canceled or land too late.
+
+These are experimental defaults. The geometry assumes exposure radii of 55
+and 45 yards, roughly parallel lanes and space for up to 97 yards of depth.
+Floor and sight checks only test endpoints. An unavailable reserve, blocked
+route or a failed taunt can still leave a post uncovered. A cast alone cannot
+establish effective healing. Use `python tools/rsim.py coverage report.json
+--spell "Spell Name" --relay --window 40:60` to compare destinations,
+assignment changes, exposure, taunt requests and landed gains. A swap's
+`arrived` signal for watches refers to the first wave only. Use
+`python tools/rsim.py relay report.json --details --lanes-from 25` for the
+first loss, observed taunt pickups, handoffs and direct healing results.
 
 If you find yourself wanting a new *kind* of behavior repeatedly, that's a signal
 to add a new generic shape (below) rather than a one-off C++ action.
@@ -738,3 +851,40 @@ to add a new generic shape (below) rather than a one-off C++ action.
 4. Document it in the shape table above.
 5. Re-run cmake **configure** if you added files (module is glob-collected).
 ```
+
+
+## Raid Brain 2.3 execution options (private Lab)
+
+These parameters opt into the execution candidate. The live server and all historical JSON files keep their previous behavior. Use the normal trigger and explicit action priorities. A higher ranked survival order should run before a station or focus. A new engine decision needs a fresh matching trigger offer. A queued action alone cannot renew an assignment. The first satisfied owner guards the rest of the decision and releases at its end. Invalidation, expiry of a timed trigger, a new phase or an emergency therefore needs no cancel rule. These are engine decision boundaries. Already active casts and movement splines can outlive one decision.
+
+### Station and relief
+
+* Ordinary `stack_point` moves and yields on arrival. `hold: true` keeps consuming the decision after arrival. Use this when doing nothing else is intentional.
+* `defend: true` with positive radius yields for useful local work. Do not combine it with hold. Reissue the station using a persistent trigger to return after displacement. Ordinary spacing, chasing and some movement requests are constrained. Forced motion and higher priority survival are allowed. Healing prefers an injured ally in sight near the anchor with ordinary selection as fallback. This is a preference, not a guarantee of survival.
+* `local_tank: true` also limits tank assist, pickup, attacks and taunts outside the post. Use only for a local tank. A tank protecting a central group may need to intercept distant enemies. This setting is separate from defend.
+* `handoff: [x,y,z]` requires an explicit home z. Give the two tanks reciprocal alternate points. After reaching home, a clear landing near the opposite point changes the defended side. A small knockback keeps the current side. A failed crossing alone cannot transfer the duty. The landing latch resets on a fresh pull epoch. It detects geography, not why the actor moved.
+* `post` and `posts` are one-based position and roster width (1 to 40). Use a role on `manual_engage` with no class or split. Use one rule per post and the same role and width across a line. The first N eligible in-map bots in group order, including dead members, are primary. With N=2, members 1,3,5 back one station and 2,4,6 back the other. Death promotes the next living member on that line. Revival restores precedence. Keep reserves free of conflicting duties. A missing line stays vacant. Disconnects and roster or role changes can reindex members. A post requires its trigger to stay eligible.
+
+```json
+{
+  "trigger": {"shape":"manual_engage","role":"healer"},
+  "actions": [
+    {"shape":"stack_point","params":{"x":2490,"y":-2955,"z":241.3,"radius":6,"defend":true,"post":1,"posts":3},"priority":8}
+  ]
+}
+```
+
+### Focus and controlled units
+
+* Add `"own":true` to an `attack` action's params to keep a satisfied valid target through the rest of that decision. It blocks lower JSON picks, DPS or tank assist and lowest-HP retargets. Normal class actions can still use the tick. Avoid duplicate suppress rules. Set higher priority for any emergency or temporary target override.
+* `charm_and_cast` with `sequence:true` uses normal direct spell casts. A cooling first command yields for a lower pet command while protecting the channel from ordinary actions. Put the defensive pet command above its taunt. Range and failed casts still matter. For a sequenced boss command, `"protect_aura":"bone barrier"` requires that visible aura. A successful cast records one enemy, controlled unit and owner per coordinator. The taunt guard is valid only while that unit is alive, still controlled by that owner, protected and the enemy's actual victim within the same epoch and claim lifetime (at most 30 seconds). A cast or a sampled hit alone cannot establish a safe handoff.
+
+### Staggered recovery
+
+For `coordinated_cd`, use `pressure:true` with one recovery spell. Give all three rules the same channel and gap of at least 1000 ms. The staged policy uses 12000 ms duration and gap, `encounter_active`, non-tank druids with `innervate` and `lowest_mana_healer`, priests with `hymn of hope` on self and healer shamans with `mana tide totem` on self. Include ferals if the group has them. Their class action handles caster form. Use these rules in place of the old HP gates in a private global. Keep the original global for controls.
+
+```json
+{"shape":"coordinated_cd","params":{"pressure":true,"spells":"innervate","target":"lowest_mana_healer","channel":"mana_recovery","duration_ms":12000,"gap_ms":12000},"priority":4.1}
+```
+
+Only living nearby mana healers contribute. Tide uses the caster's subgroup within 30 yards. Other spells consider 40 yards. Single-target selection checks sight and existing Innervate. Pressure uses the low and mean mana percentages and recent net change, which includes regeneration, replenishment and changes in nearby membership. Audit actual spell events, mana received and recovery cooldowns before tuning the thresholds. See `raid-lab/brain-v2-3-execution/fixtures/pressure/_global.json` and `docs/raid-brain-2/diagnostics-execution.md` in the parent workspace. These are engineering candidates. The learner vocabulary and prompts are unchanged.
